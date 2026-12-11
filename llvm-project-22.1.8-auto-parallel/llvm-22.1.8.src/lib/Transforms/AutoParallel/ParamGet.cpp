@@ -1,6 +1,111 @@
 
 #include "llvm/Transforms/Scalar/ParamGet.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Operator.h"
 using namespace llvm;
+
+static Type *inferPointerType(Value *Ptr) {
+  if (!Ptr || !Ptr->getType()->isPointerTy())
+    return nullptr;
+
+  // 優先順位1：ポインタ自身の定義情報
+  if (auto *AI = dyn_cast<AllocaInst>(Ptr))
+    return AI->getAllocatedType();
+
+  if (auto *GV = dyn_cast<GlobalVariable>(Ptr))
+    return GV->getValueType();
+
+  if (auto *GEP = dyn_cast<GEPOperator>(Ptr))
+    return GEP->getResultElementType();
+
+  // 優先順位2：使用命令が持つ型情報
+  Type *Candidate = nullptr;
+
+  for (User *U : Ptr->users()) {
+    Type *Ty = nullptr;
+
+    if (auto *GEP = dyn_cast<GEPOperator>(U)) {
+      if (GEP->getPointerOperand() == Ptr)
+        Ty = GEP->getSourceElementType();
+    }
+    else if (auto *LI = dyn_cast<LoadInst>(U)) {
+      if (LI->getPointerOperand() == Ptr)
+        Ty = LI->getType();
+    }
+    else if (auto *SI = dyn_cast<StoreInst>(U)) {
+      if (SI->getPointerOperand() == Ptr)
+        Ty = SI->getValueOperand()->getType();
+    }
+    else if (auto *RMW = dyn_cast<AtomicRMWInst>(U)) {
+      if (RMW->getPointerOperand() == Ptr)
+        Ty = RMW->getValOperand()->getType();
+    }
+    else if (auto *CXI = dyn_cast<AtomicCmpXchgInst>(U)) {
+      if (CXI->getPointerOperand() == Ptr)
+        Ty = CXI->getCompareOperand()->getType();
+    }
+
+    if (!Ty)
+      continue;
+
+    // 同じ優先順位の型候補を比較
+    if (Candidate && Candidate != Ty)
+      return nullptr;
+
+    Candidate = Ty;
+  }
+
+  // 候補がなければnullptr
+  return Candidate;
+}
+
+// Lifted floating-point values are stored through byte GEPs as integer bit
+// patterns (load i64 -> bitcast to double, and the reverse for stores).  A
+// reduction must use the semantic FP type; using the GEP's i8 element type
+// creates an i8 accumulator, while using i64 performs integer addition on the
+// bits of a double.
+static Type *inferReductionType(Value *Ptr) {
+  if (!Ptr || !Ptr->getType()->isPointerTy())
+    return Ptr ? Ptr->getType() : nullptr;
+
+  Type *FPCandidate = nullptr;
+  auto MergeFPType = [&](Type *Ty) {
+    if (!Ty || (!Ty->isFloatTy() && !Ty->isDoubleTy()))
+      return true;
+    if (FPCandidate && FPCandidate != Ty)
+      return false;
+    FPCandidate = Ty;
+    return true;
+  };
+
+  for (User *U : Ptr->users()) {
+    if (auto *LI = dyn_cast<LoadInst>(U)) {
+      if (LI->getPointerOperand() != Ptr)
+        continue;
+      if (!MergeFPType(LI->getType()))
+        return nullptr;
+      for (User *LoadUser : LI->users()) {
+        auto *BC = dyn_cast<BitCastInst>(LoadUser);
+        if (BC && BC->getOperand(0) == LI &&
+            !MergeFPType(BC->getType()))
+          return nullptr;
+      }
+    } else if (auto *SI = dyn_cast<StoreInst>(U)) {
+      if (SI->getPointerOperand() != Ptr)
+        continue;
+      Value *Stored = SI->getValueOperand();
+      if (!MergeFPType(Stored->getType()))
+        return nullptr;
+      if (auto *BC = dyn_cast<BitCastInst>(Stored)) {
+        if (!MergeFPType(BC->getOperand(0)->getType()))
+          return nullptr;
+      }
+    }
+  }
+
+  return FPCandidate ? FPCandidate : inferPointerType(Ptr);
+}
 
 bool ParamGet::runOnModule(Module &M)
 {
@@ -390,9 +495,10 @@ Loop* ParamGet::captureInstructionForLoop( Function &F, LLVMContext &TheContext,
 			BasicBlock* tempBB = BasicBlock::Create(TheContext);
 			tempBB->setName(exitBBName);//we set name to BB, because doing this is useful.
 			PGC.CreatedBB.push_back(make_pair(exitBBName, tempBB));
-			errs()<<"Exiting block: ";
-			tempBB->print(errs());
-			errs()<<"\n";
+			// tempBB is not attached to a Function yet.  In LLVM 22,
+			// BasicBlock::print() follows the parent to its Module, so printing
+			// this detached placeholder dereferences a null parent.
+			errs()<<"Exit block placeholder: "<<tempBB->getName()<<"\n";
 			//-------------------//
 		}
 	}
@@ -649,8 +755,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_global_thread_num_decl(Module &M, IRB
 	ArrayRef<Type*> ArgsRef(Args);
 	FunctionType* kmpc_thrad_numType =
 		FunctionType::get(Builder.getInt32Ty(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_global_thread_num", kmpc_thrad_numType);
-	OMPParamMap.insert(make_pair("__kmpc_global_thread_num", dyn_cast<Value>(gotF)));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_global_thread_num", kmpc_thrad_numType);
+	OMPParamMap.insert(make_pair("__kmpc_global_thread_num", gotF.getCallee()));
 }
 void ParamGet::ParamGetCommon::insert_kmpc_for_static_init_4_decl(Module &M, IRBuilder<> &Builder, StructType* IdentT)
 {
@@ -698,13 +804,13 @@ void ParamGet::ParamGetCommon::insert_kmpc_for_static_init_4_decl(Module &M, IRB
 	ArrayRef<Type*> ArgsRef(Args);
 	FunctionType* kmpc_initType =
 		FunctionType::get(Builder.getVoidTy(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_for_static_init_4", kmpc_initType);
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_for_static_init_4", kmpc_initType);
 
 	//debug
 	// errs()<<"__kmpc_for_static_init_4: \n";
 	// gotF->print(errs()); errs()<<"\n";
 
-	OMPParamMap.insert(make_pair("__kmpc_for_static_init_4", dyn_cast<Value>(gotF) ));
+	OMPParamMap.insert(make_pair("__kmpc_for_static_init_4", gotF.getCallee() ));
 	/*
 	May be we should add this function's ref into some map.
 	(for use as operand)
@@ -727,8 +833,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_for_static_init_8_decl(Module &M, IRB
 	ArrayRef<Type*> ArgsRef(Args);
 	FunctionType* kmpc_initType =
 		FunctionType::get(Builder.getVoidTy(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_for_static_init_8", kmpc_initType);
-	OMPParamMap.insert(make_pair("__kmpc_for_static_init_8", dyn_cast<Value>(gotF) ));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_for_static_init_8", kmpc_initType);
+	OMPParamMap.insert(make_pair("__kmpc_for_static_init_8", gotF.getCallee() ));
 
 }
 void ParamGet::ParamGetCommon::insert_kmpc_dispatch_init_4_decl(Module &M, IRBuilder<> &Builder, StructType* IdentT)
@@ -745,8 +851,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_dispatch_init_4_decl(Module &M, IRBui
 	ArrayRef<Type*> ArgsRef(Args);
 	FunctionType* kmpc_initType =
 		FunctionType::get(Builder.getVoidTy(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_dispatch_init_4", kmpc_initType);
-	OMPParamMap.insert(make_pair("__kmpc_dispatch_init_4", dyn_cast<Value>(gotF) ));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_dispatch_init_4", kmpc_initType);
+	OMPParamMap.insert(make_pair("__kmpc_dispatch_init_4", gotF.getCallee() ));
 
 }
 void ParamGet::ParamGetCommon::insert_kmpc_dispatch_init_8_decl(Module &M, IRBuilder<> &Builder, StructType* IdentT)
@@ -763,8 +869,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_dispatch_init_8_decl(Module &M, IRBui
 	ArrayRef<Type*> ArgsRef(Args);
 	FunctionType* kmpc_initType =
 		FunctionType::get(Builder.getVoidTy(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_dispatch_init_8", kmpc_initType);
-	OMPParamMap.insert(make_pair("__kmpc_dispatch_init_8", dyn_cast<Value>(gotF) ));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_dispatch_init_8", kmpc_initType);
+	OMPParamMap.insert(make_pair("__kmpc_dispatch_init_8", gotF.getCallee() ));
 
 }
 void ParamGet::ParamGetCommon::insert_kmpc_dispatch_next_4_decl(Module &M, IRBuilder<> &Builder, StructType* IdentT)
@@ -781,8 +887,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_dispatch_next_4_decl(Module &M, IRBui
 	ArrayRef<Type*> ArgsRef(Args);
 	FunctionType* kmpc_initType =
 		FunctionType::get(Builder.getInt32Ty(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_dispatch_next_4", kmpc_initType);
-	OMPParamMap.insert(make_pair("__kmpc_dispatch_next_4", dyn_cast<Value>(gotF) ));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_dispatch_next_4", kmpc_initType);
+	OMPParamMap.insert(make_pair("__kmpc_dispatch_next_4", gotF.getCallee() ));
 
 }
 void ParamGet::ParamGetCommon::insert_kmpc_dispatch_next_8_decl(Module &M, IRBuilder<> &Builder, StructType* IdentT)
@@ -799,8 +905,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_dispatch_next_8_decl(Module &M, IRBui
 	ArrayRef<Type*> ArgsRef(Args);
 	FunctionType* kmpc_initType =
 		FunctionType::get(Builder.getInt32Ty(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_dispatch_next_8", kmpc_initType);
-	OMPParamMap.insert(make_pair("__kmpc_dispatch_next_8", dyn_cast<Value>(gotF) ));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_dispatch_next_8", kmpc_initType);
+	OMPParamMap.insert(make_pair("__kmpc_dispatch_next_8", gotF.getCallee() ));
 
 }
 void ParamGet::ParamGetCommon::insert_kmpc_for_static_fini_decl(Module &M, IRBuilder<> &Builder, StructType* IdentT)
@@ -822,8 +928,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_for_static_fini_decl(Module &M, IRBui
 	ArrayRef<llvm::Type*> ArgsRef(Args);
 	FunctionType* kmpc_finiType =
 		llvm::FunctionType::get(Builder.getVoidTy(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_for_static_fini", kmpc_finiType);
-	OMPParamMap.insert(make_pair("__kmpc_for_static_fini", dyn_cast<Value>(gotF) ));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_for_static_fini", kmpc_finiType);
+	OMPParamMap.insert(make_pair("__kmpc_for_static_fini", gotF.getCallee() ));
 }
 void ParamGet::ParamGetCommon::insert_kmpc_fork_call_decl(Module &M, IRBuilder<> &Builder, StructType* IdentT)
 {
@@ -855,8 +961,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_fork_call_decl(Module &M, IRBuilder<>
 	};
 	FunctionType* kmpc_forkTy =
 		FunctionType::get(Builder.getVoidTy(), TypeParams, true);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_fork_call", kmpc_forkTy);
-	OMPParamMap.insert(make_pair("__kmpc_fork_call", dyn_cast<Value>(gotF) ));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_fork_call", kmpc_forkTy);
+	OMPParamMap.insert(make_pair("__kmpc_fork_call", gotF.getCallee() ));
 }
 void ParamGet::ParamGetCommon::insert_kmpc_reduce_nowait_decl(Module &M, IRBuilder<> &Builder, StructType* IdentT)
 {	
@@ -895,8 +1001,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_reduce_nowait_decl(Module &M, IRBuild
 
 	FunctionType* kmpc_initType =
 		FunctionType::get(Builder.getInt32Ty(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_reduce_nowait", kmpc_initType);
-	OMPParamMap.insert(make_pair("__kmpc_reduce_nowait", dyn_cast<Value>(gotF) ));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_reduce_nowait", kmpc_initType);
+	OMPParamMap.insert(make_pair("__kmpc_reduce_nowait", gotF.getCallee() ));
 }
 
 
@@ -921,8 +1027,8 @@ void ParamGet::ParamGetCommon::insert_kmpc_end_reduce_nowait_decl(Module &M, IRB
 
 	FunctionType* kmpc_initType =
 		FunctionType::get(Builder.getVoidTy(), ArgsRef, false);
-	Constant* gotF = M.getOrInsertFunction("__kmpc_end_reduce_nowait", kmpc_initType);
-	OMPParamMap.insert(make_pair("__kmpc_end_reduce_nowait", dyn_cast<Value>(gotF) ));
+	FunctionCallee gotF = M.getOrInsertFunction("__kmpc_end_reduce_nowait", kmpc_initType);
+	OMPParamMap.insert(make_pair("__kmpc_end_reduce_nowait", gotF.getCallee() ));
 }
 
 
@@ -1005,7 +1111,7 @@ FunctionType* ParamGet::ParamGetCommon::setOMP_outlinedFuncType(IRBuilder<> &Bui
 Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruction* I)
 {
 	//Use this func when we want to built "CapturedInstVector" as func's inst.
-	Value* buildval;
+	Value* buildval = nullptr;
 	//string str,userstr;
 	errs()<<"Build Inst:\t";
 	I->print(errs());errs()<<"\n";
@@ -1015,6 +1121,31 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 
 
 	switch(I->getOpcode()){
+		case Instruction::FNeg:
+			if (auto *FNeg = dyn_cast<UnaryOperator>(I))
+			{
+				Value *OldV = FNeg->getOperand(0);
+				Value *V = nullptr;
+				if (OldV->hasName())
+				{
+					auto It = BuiltValMap.find(OldV->getName().str());
+					if (It != BuiltValMap.end())
+						V = It->second;
+				}
+				if (!V && isa<Constant>(OldV))
+					V = OldV;
+				if (!V)
+				{
+					errs()<<"[ParamGet] Cannot rebuild fneg operand: ";
+					OldV->print(errs()); errs()<<"\n";
+					return nullptr;
+				}
+				buildval = Builder.CreateFNeg(V);
+				if (auto *NewI = dyn_cast<Instruction>(buildval))
+					NewI->copyFastMathFlags(FNeg);
+				BuiltValMap.insert_or_assign(I->getName().str(), buildval);
+			}
+			break;
 		//Terminator Instructions
 		case Instruction::Ret:
 			if(dyn_cast<ReturnInst>(I))
@@ -1048,7 +1179,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 					// find two blocks
 					for(int i=0;i<2;i++)
 					{
-						string str = BI->getSuccessor(i)->getName();//block name
+						string str = BI->getSuccessor(i)->getName().str();//block name
 						//(debug)
 						errs()<<"\tCondBr BB name:\t"<<str<<"\n";
 						//related bb search-------
@@ -1175,7 +1306,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 		case Instruction::Invoke://ok in beforeBS.ll
 			if(InvokeInst* II = dyn_cast<InvokeInst>(I))
 			{
-				Value* Callee = II->getCalledValue();
+				Value* Callee = II->getCalledOperand();
 				if( Callee->hasName() &&
 					BuiltValMap.find(Callee->getName().str()) != BuiltValMap.end() )
 				{
@@ -1186,7 +1317,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 				}
 
 				const unsigned int numsuc = II->getNumSuccessors();
-				const unsigned int argnum = II->getNumArgOperands();
+				const unsigned int argnum = II->arg_size();
 				Value* Args[argnum];
 				BasicBlock* operands[numsuc];
 
@@ -1230,6 +1361,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 				}
 				buildval = dyn_cast<Value>(
 						Builder.CreateInvoke(
+								II->getFunctionType(),
 								/* Value *Callee */Callee,//this is called function
 								/* BasicBlock *NormalDest */operands[0],
 								/* BasicBlock *UnwindDest */operands[1],
@@ -1494,7 +1626,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 				auto AllocaInst =	Builder.CreateAlloca(
 									AI->getAllocatedType()
 								);
-				AllocaInst->setAlignment(AI->getAlignment());
+				AllocaInst->setAlignment(AI->getAlign());
 				buildval = dyn_cast<Value>(AllocaInst);
 				//val map make			
 				BuiltValMap.insert( make_pair(I->getName().str(),buildval) );
@@ -1521,8 +1653,9 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 				//build the instruction
 				buildval = dyn_cast<Value>(
 					Builder.CreateAlignedLoad(
+						LI->getType(),
 						loadMemory,
-						LI->getAlignment()
+						LI->getAlign()
 					)
 				);
 				//insert the built load instruction as the original one
@@ -1571,7 +1704,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 							Builder.CreateAlignedStore(
 								operands[0],
 								operands[1],
-								SI->getAlignment()
+								SI->getAlign()
 							)
 						);
 				}
@@ -1741,6 +1874,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 						/* Value *Ptr */ operands[0],
 						/* Value *Cmp */ operands[1],
 						/* Value *New */ operands[2],
+						/* MaybeAlign Align */ ACXI->getAlign(),
 						/* AtomicOrdering SuccessOrdering */ ACXI->getSuccessOrdering(),
 						/* AtomicOrdering FailureOrdering */ ACXI->getFailureOrdering(),
 						/* SyncScope::ID SSID=SyncScope::System*/ ACXI->getSyncScopeID()
@@ -1779,6 +1913,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 						/* AtomicRMWInst::BinOP Op */ ARMWI->getOperation(),
 						/* Value *Ptr */ operands[0],
 						/* Value *Val */ operands[1],
+						/* MaybeAlign Align */ARMWI->getAlign(),
 						/* AtomicOrdering Ordering */ ARMWI->getOrdering(),
 						/* SyncScope::ID SSID=SyncScope::System*/ ARMWI->getSyncScopeID()
 							)
@@ -1843,7 +1978,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 					errs()<<"New V is same as the original V\n";
 				}
 
-				unsigned argnum = FPI->getNumArgOperands();
+				unsigned argnum = FPI->arg_size();
 				Value* Args[argnum];
 				for(unsigned i=0;i<argnum;i++)
 				{
@@ -1978,7 +2113,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 			{			
 				//parallel directives are handled in buildCapturedInstVector
 
-				Value* Callee = CI->getCalledValue();
+				Value* Callee = CI->getCalledOperand();
 				//There can be some Callee whose value is detemined by Instruction in Loop
 				//So, we search BuiltValMap for such function
 				if( Callee->hasName() &&
@@ -1993,7 +2128,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 				errs()<<"Callee:\t";
 				Callee->print(errs());errs()<<"\n";
 
-				const unsigned int argnum = CI->getNumArgOperands();
+				const unsigned int argnum = CI->arg_size();
 				Value* Args[argnum];
 				//parameter research
 				for(unsigned i=0;i<argnum;i++)
@@ -2019,6 +2154,7 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 
 				//create inst
 				CallInst* newCI = Builder.CreateCall(
+						CI->getFunctionType(),
 						/*Value Callee*/ Callee,
 						/*ArrayRef<Value*> Args=None*/ ArgsRef
 						);
@@ -2038,9 +2174,12 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 				}else if( CI->onlyReadsMemory() )
 				{
 					newCI->setOnlyReadsMemory();
-				}else if( CI->doesNotReadMemory() )
+				}else if( CI->onlyWritesMemory() )
 				{
-					newCI->setDoesNotReadMemory();
+					newCI->setOnlyWritesMemory();
+				}else if( CI->onlyWritesMemory() )
+				{
+					newCI->setOnlyWritesMemory();
 				}
 
 				if( CI->onlyAccessesArgMemory() )
@@ -2200,37 +2339,37 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 			}
 			break;
 		case Instruction::ShuffleVector:
-			errs()<<"ShuffleVector is not debugged\n";
-			if( dyn_cast<ShuffleVectorInst>(I) )
 			{
-				Value* operands[3];
+				errs()<<"Build ShuffleVector\n";
+				auto *SVI = dyn_cast<ShuffleVectorInst>(I);
+				if(!SVI)
+					return nullptr;
 
-				for(int i=0;i<3;i++)
+				Value* operands[2] = {nullptr, nullptr};
+				for(unsigned i=0;i<2;i++)
 				{
-					Value* oldV = I->getOperand(i);
-					Value* V;
-					if( oldV->hasName() &&
-						BuiltValMap.find(oldV->getName().str()) != BuiltValMap.end() )
+					Value* oldV = SVI->getOperand(i);
+					if(oldV->hasName())
 					{
-						V = BuiltValMap.find(oldV->getName().str())->second;
-					}else if( dyn_cast<Constant>(oldV) )
-					{
-						V = oldV;
-						errs()<<"New V is same as the original V\n";
+						auto found = BuiltValMap.find(oldV->getName().str());
+						if(found != BuiltValMap.end())
+							operands[i] = found->second;
 					}
-					operands[i] = V;
+					if(!operands[i])
+						operands[i] = dyn_cast<Constant>(oldV);
+					if(!operands[i])
+					{
+						errs()<<"[ParamGet] unresolved ShuffleVector operand["
+							<<i<<"]: "<<*oldV<<"\n";
+						return nullptr;
+					}
 				}
 
-				buildval = dyn_cast<Value>(
-					Builder.CreateShuffleVector(
-							/* Value *V1 */ operands[0],
-							/* Value *V2 */ operands[1],
-							/* Value *Mask */ operands[2]
-						)
-				);			
+				buildval = Builder.CreateShuffleVector(
+					operands[0], operands[1], SVI->getShuffleMask(), I->getName());
 				BuiltValMap.insert( make_pair( I->getName().str(),buildval ) );
+				break;
 			}
-			break;
 		case Instruction::ExtractValue://ok in beforeBS.ll
 			if(ExtractValueInst* EVI = dyn_cast<ExtractValueInst>(I))
 			{
@@ -2332,9 +2471,10 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 					switch(CE->getOpcode())
 					{
 						case Instruction::GetElementPtr:
-							if(CE->isGEPWithNoNotionalOverIndexing() )
+							if(auto *GEP = dyn_cast<GEPOperator>(CE))
 							{
-								if( CE->getOperand(0)->hasName() &&
+								if(GEP->hasAllConstantIndices() &&
+									CE->getOperand(0)->hasName() &&
 									BuiltValMap.find( CE->getOperand(0)->getName().str() ) != BuiltValMap.end() )
 								{
 									Value* GEPPtr = CE->getOperand(0);
@@ -2349,21 +2489,15 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 										IdxVector.push_back( CE->getOperand(ii) );
 									}
 									ArrayRef<Value*> IdxList(IdxVector);
-									Type* GEPTy;
-									if(PointerType* PT = dyn_cast<PointerType>( GEPPtr->getType() ))
-									{
-										GEPTy = PT->getElementType();
-									}
-
 									Builder.SetInsertPoint(buildI);
 									GetElementPtrInst* newGEP = dyn_cast<GetElementPtrInst>(
 										Builder.CreateGEP(
-												/*Type* Ty*/ GEPTy,
+												/*Type* Ty*/ GEP->getSourceElementType(),
 												/*Value* Ptr*/ GEPPtr,
 												/*ArrayRef<Value*> IdxList*/ IdxList
 										)
 									);
-									newGEP->setIsInBounds(1);//this is ConstantExpr so inbounds
+									newGEP->setIsInBounds(GEP->isInBounds());
 									buildI->setOperand(i, dyn_cast<Value>(newGEP));
 									Builder.SetInsertPoint( Builder.GetInsertBlock() );
 								}
@@ -2428,8 +2562,15 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 	}
 
 
+	if (!buildval)
+	{
+		errs()<<"[ParamGet] Instruction was not rebuilt: ";
+		I->print(errs()); errs()<<"\n";
+		return nullptr;
+	}
+
 	string str = I->getName().str();
-	if( !( str[0] >= '0' && str[0] <= '9' ) )
+	if( !str.empty() && !( str[0] >= '0' && str[0] <= '9' ) )
 	{
 		buildval->setName( str );
 	}
@@ -3256,7 +3397,7 @@ void ParamGet::ParamGetCommon::buildInitialValueOfIndexVariable(IRBuilder<> &Bui
 			Builder.CreateAlignedStore(
 				InitForThread,
 				MemVal,
-				align
+				Align(align)
 				);
 		}else
 		{
@@ -3644,7 +3785,8 @@ void ParamGet::ParamGetCommon::insertForOMPVarAndArgument(Module &M, IRBuilder<>
 				{	
 					case Type::TypeID::StructTyID:			
 					case Type::TypeID::ArrayTyID:
-					case Type::TypeID::VectorTyID:
+					case Type::TypeID::FixedVectorTyID:
+					case Type::TypeID::ScalableVectorTyID:
 					case Type::TypeID::X86_FP80TyID:
 					case Type::TypeID::FP128TyID:
 					case Type::TypeID::PPC_FP128TyID:
@@ -3755,7 +3897,7 @@ void ParamGet::ParamGetCommon::createLocalAllocaForReductionVariable(IRBuilder<>
 		Type* RedVarTy = reditr.second.first->getType();//This is RedVar before Create RedVar_Local
 		if( RedVarTy->isPointerTy() )//this is not for phi, for Load
 		{
-			RedVarTy = dyn_cast<PointerType>(RedVarTy)->getElementType();
+			RedVarTy = inferReductionType(reditr.second.first);
 		}
 		//(debug)
 		// errs()<<"reduction variable: ";
@@ -3774,7 +3916,7 @@ void ParamGet::ParamGetCommon::createLocalAllocaForReductionVariable(IRBuilder<>
 
 		//create AllocaInst
 		AllocaInst* ValueAlloca = Builder.CreateAlloca( RedVarTy );
-		ValueAlloca->setAlignment(align);
+		ValueAlloca->setAlignment(Align(align));
 		Value* buildval = dyn_cast<Value>(ValueAlloca);
 
 		//set name of local reduction variable
@@ -3801,7 +3943,7 @@ void ParamGet::ParamGetCommon::createLocalAllocaForReductionVariable(IRBuilder<>
 	//create .omp.reduction.red_list alloca
 	auto red_listAlloca =
 		Builder.CreateAlloca( ArrayType::get(Builder.getInt8Ty()->getPointerTo(), ReductionValMap.size()) );
-	red_listAlloca->setAlignment(8);
+	red_listAlloca->setAlignment(Align(8));
 
 	Value* buildval = dyn_cast<Value>(red_listAlloca);
 	buildval->setName( ".omp.reduction.red_list" );
@@ -3822,17 +3964,18 @@ void ParamGet::ParamGetCommon::createLocalAllocaForAnyPrivateVariable(IRBuilder<
 			continue;
 		}			
 
-		Type* priT = priV->getType()->getPointerElementType();
+		Type* priT = inferPointerType(priV);
 		unsigned align = 0;
 		Value* buildval;
 		if(	priT->getTypeID() == Type::TypeID::StructTyID ||
 				priT->getTypeID() == Type::TypeID::ArrayTyID ||
-				priT->getTypeID() == Type::TypeID::VectorTyID )
+				priT->getTypeID() == Type::TypeID::FixedVectorTyID ||
+				priT->getTypeID() == Type::TypeID::ScalableVectorTyID )
 		{
 			//set alignment of these structured type variable
 			if( AllocaInst* AI = dyn_cast<AllocaInst>(priV) )
 			{
-				align = AI->getAlignment();
+				align = AI->getAlign().value();
 			}else if( GlobalVariable* GV = dyn_cast<GlobalVariable>(priV) )
 			{
 				align = GV->getAlignment();
@@ -3847,7 +3990,7 @@ void ParamGet::ParamGetCommon::createLocalAllocaForAnyPrivateVariable(IRBuilder<
 			{
 				//build alloca inst
 				auto prialloca = Builder.CreateAlloca( priT );
-				prialloca->setAlignment( align );
+				prialloca->setAlignment( Align(align) );
 				prialloca->setName( priName );
 
 				//record the built inst
@@ -3867,7 +4010,7 @@ void ParamGet::ParamGetCommon::createLocalAllocaForAnyPrivateVariable(IRBuilder<
 				errs()<<"we create new alloca for this value\n";
 				unsigned align = calcAlignOfType(AllocatedType);
 				AllocaInst* AI = Builder.CreateAlloca(AllocatedType);
-				AI->setAlignment(align);//this pointer type is 64bits
+				AI->setAlignment(Align(align));//this pointer type is 64bits
 				if(Value* buildval = dyn_cast<Value>(AI))
 				{
 					buildval->setName( priName );
@@ -3896,7 +4039,7 @@ Value* ParamGet::ParamGetCommon::getInitialValueForReductionOperand(
 	Type* RedVarTy = redV->getType();
 	if( RedVarTy->isPointerTy() )//this is not for phi, for Load
 	{
-		RedVarTy = dyn_cast<PointerType>(RedVarTy)->getElementType();
+		RedVarTy = inferReductionType(redV);
 	}
 	
 	switch( redop )
@@ -4054,7 +4197,7 @@ void ParamGet::ParamGetCommon::storeLocalInitialValueForReduction(IRBuilder<> &B
 		Type* RedVarTy = reditr.second.first->getType();//This is RedVar before Create RedVar_Local
 		//this is not for phi, for Load
 		if( RedVarTy->isPointerTy() ){
-			RedVarTy = dyn_cast<PointerType>(RedVarTy)->getElementType();
+			RedVarTy = inferReductionType(reditr.second.first);
 		}
 		//set align
 		unsigned align = 4;
@@ -4107,7 +4250,7 @@ void ParamGet::ParamGetCommon::storeLocalInitialValueForReduction(IRBuilder<> &B
 			Builder.CreateAlignedStore(
 				initialV,
 				DstVal,
-				align
+				Align(align)
 			);
 		}
 	}//end of for reditr
@@ -4137,18 +4280,19 @@ void ParamGet::ParamGetCommon::copyInitialValForFirstPrivate(IRBuilder<> &Builde
 			continue;			
 		}
 
-		OrigPriTy = OrigPriV->getType()->getPointerElementType();
+		OrigPriTy = inferPointerType(OrigPriV);
 		switch(OrigPriTy->getTypeID())
 		{
 
 			//if composite type, create memcpy
 			case Type::TypeID::StructTyID:
 			case Type::TypeID::ArrayTyID:
-			case Type::TypeID::VectorTyID:
+			case Type::TypeID::FixedVectorTyID:
+			case Type::TypeID::ScalableVectorTyID:
 				//align get
 				if( AllocaInst* AI = dyn_cast<AllocaInst>(OrigPriV) )
 				{
-					align = AI->getAlignment();
+					align = AI->getAlign().value();
 				}else if( GlobalVariable* GV = dyn_cast<GlobalVariable>(OrigPriV) )
 				{
 					align = GV->getAlignment();
@@ -4188,9 +4332,9 @@ void ParamGet::ParamGetCommon::copyInitialValForFirstPrivate(IRBuilder<> &Builde
 					errs()<<"str "<<str<<"\n";
 					Builder.CreateMemCpy(
 						/*Value *Dst*/BuiltValMap.find(str)->second,
-						/*unsigned DstAlign*/align,
+						/*MaybeAlign DstAlign*/MaybeAlign(align),
 						/*Value *Src*/BuiltValMap.find( argstr )->second,
-						/*unsigned SrcAlign*/align,
+						/*MaybeAlign SrcAlign*/MaybeAlign(align),
 						/*uing64_t Size*/TypeSize
 					);
 				}
@@ -4235,8 +4379,9 @@ void ParamGet::ParamGetCommon::copyInitialValForFirstPrivate(IRBuilder<> &Builde
 					BuiltValMap.find(str)->second->print(errs()); errs()<<"\n";
 
 					Value* LoadVal = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						inferPointerType(BuiltValMap.find(argstr)->second),
 						BuiltValMap.find(argstr)->second,//this value's corresponding argument of outlined func 
-						align
+						Align(align)
 					));
 
 					//(debug)
@@ -4246,11 +4391,12 @@ void ParamGet::ParamGetCommon::copyInitialValForFirstPrivate(IRBuilder<> &Builde
 					Builder.CreateAlignedStore(
 						LoadVal,
 						DstVal,
-						align
+						Align(align)
 					);
 				}else
 				{
 					Value* buildval;
+					Type *LoadTy = valitr->second->getType();
 					align = calcAlignOfType( valitr->second->getType() );
 					errs()<<"str:"<<str<<"\n";
 
@@ -4268,8 +4414,9 @@ void ParamGet::ParamGetCommon::copyInitialValForFirstPrivate(IRBuilder<> &Builde
 						OrigPriV->dump();
 					}
 					buildval = dyn_cast<Value>(Builder.CreateAlignedLoad( 
+						LoadTy,
 						loadVal,
-						align
+						Align(align)
 					));
 					//2.Use 1. as initial value of ReplacementMap
 					buildval->setName( str );
@@ -4298,8 +4445,10 @@ void ParamGet::ParamGetCommon::copyInitialValForFirstPrivate(IRBuilder<> &Builde
 	}//end of for
 }
 
-void ParamGet::ParamGetCommon::buildAllocaForOMPVar(IRBuilder<> Builder)
+void ParamGet::ParamGetCommon::buildAllocaForOMPVar(IRBuilder<> &Builder)
 {
+	IRBuilderBase::InsertPointGuard IPGuard(Builder);
+
 	/* OMPParamMap will be updated:
 	str 
 		"loopvar"	|
@@ -4328,28 +4477,28 @@ void ParamGet::ParamGetCommon::buildAllocaForOMPVar(IRBuilder<> Builder)
 
 
 	alloca = Builder.CreateAlloca( Builder.getIntNTy(CondOperandIntegerSize) );
-	alloca->setAlignment(align);
+	alloca->setAlignment(Align(align));
 	str = "plower";
 	alloca->setName(str);
 	OMPParamMap.insert(make_pair(str,dyn_cast<Value>(alloca)));
 
 	//Upper Bound (for branch)
 	alloca = Builder.CreateAlloca( Builder.getIntNTy(CondOperandIntegerSize) );
-	alloca->setAlignment(align);
+	alloca->setAlignment(Align(align));
 	str = "pupper";
 	alloca->setName(str);
 	OMPParamMap.insert(make_pair(str,dyn_cast<Value>(alloca)));
 
 	//Pointer to the stride
 	alloca = Builder.CreateAlloca( Builder.getIntNTy(CondOperandIntegerSize) );
-	alloca->setAlignment(align);
+	alloca->setAlignment(Align(align));
 	str = "pstride";
 	alloca->setName(str);
 	OMPParamMap.insert(make_pair(str,dyn_cast<Value>(alloca)));
 
 	//pointer to the "last iteration" flag
 	alloca = Builder.CreateAlloca( Builder.getInt32Ty() );
-	alloca->setAlignment(4);
+	alloca->setAlignment(Align(4));
 	str = "plastiter";
 	alloca->setName(str);
 	OMPParamMap.insert(make_pair(str,dyn_cast<Value>(alloca)));
@@ -4447,13 +4596,15 @@ void ParamGet::ParamGetCommon::insertBounds(IRBuilder<> &Builder, Value* InitLoa
 
 			if( PointerType* PT = dyn_cast<PointerType>(CondLoad->getType()) )
 			{
-				if( PT->getElementType()->isIntegerTy(32) )
+				Type *ElementTy = inferPointerType(CondLoad);
+
+				if( ElementTy == Builder.getInt32Ty() )
 				{
 					UBCalc = Builder.CreateAShr(
 						UBCalc,
 						Builder.getIntN(CondOperandIntegerSize,2)
 						);
-				}else if( PT->getElementType()->isIntegerTy(64) )
+				}else if( ElementTy == Builder.getInt64Ty() )
 				{
 					UBCalc = Builder.CreateAShr(
 						UBCalc,
@@ -4620,7 +4771,7 @@ void ParamGet::ParamGetCommon::createAllocaForShareAfterLoop(IRBuilder<> &Builde
 					if(!resultV->hasName()){
 						resultV->setName("reduction.used.after.loop");
 					}
-					string resultName = resultV->getName();
+					string resultName = resultV->getName().str();
 					ReductionResultMap.insert(make_pair(resultName, redShareMemory));
 				}
 			}
@@ -4633,7 +4784,7 @@ void ParamGet::ParamGetCommon::createAllocaForShareAfterLoop(IRBuilder<> &Builde
 						if(!resultV->hasName()){
 							resultV->setName("reduction.used.after.loop");
 						}
-						string resultName = resultV->getName();
+						string resultName = resultV->getName().str();
 						ReductionResultMap.insert(make_pair(resultName, redShareMemory));
 					}
 				}
@@ -4766,11 +4917,12 @@ void ParamGet::ParamGetCommon::createLoadForShareAfterLoop(IRBuilder<> &Builder,
 				}else if( dyn_cast<PointerType>(AllocaVal->getType()) )
 				{
 					bool continueflag = false;
-					switch( AllocaVal->getType()->getPointerElementType()->getTypeID() )
+				switch( inferPointerType(AllocaVal)->getTypeID() )
 					{						
 						case Type::TypeID::StructTyID:
 						case Type::TypeID::ArrayTyID:
-						case Type::TypeID::VectorTyID:
+						case Type::TypeID::FixedVectorTyID:
+						case Type::TypeID::ScalableVectorTyID:
 							continueflag = true;
 							errs()<<"it is class, structure or vector. so we skip load\n";
 							//class, structure, and vector is copied with memcpy in outlined func
@@ -4794,8 +4946,9 @@ void ParamGet::ParamGetCommon::createLoadForShareAfterLoop(IRBuilder<> &Builder,
 			align = calcAlignOfType(I->getType());
 			Builder.SetInsertPoint(LoopPreheaderBB->getTerminator());
 			LoadVal = dyn_cast<Value>(Builder.CreateAlignedLoad(
+				I->getType(),
 				AllocaVal,
-				align
+				Align(align)
 			));
 			I->replaceAllUsesWith(LoadVal);
 		}
@@ -4846,7 +4999,7 @@ void ParamGet::ParamGetCommon::buildAllocaForShareInLoop(IRBuilder<> &Builder, s
 	//if vector type, create alloca for it
 	unsigned align = calcAlignOfType(checkTy);
 	AllocaInst* AI = Builder.CreateAlloca( checkTy );
-	AI->setAlignment( align );
+	AI->setAlignment( Align(align) );
 
 	//register alloca to FuncArgument
 	FuncArgumentMap.find( argName )->second = AI;
@@ -4858,7 +5011,7 @@ void ParamGet::ParamGetCommon::buildAllocaForShareInLoop(IRBuilder<> &Builder, s
 	Builder.CreateAlignedStore(
 		argV,
 		AI,
-		align
+		Align(align)
 	);
 	//load is created in insertForOMPVarAndArgument
 }
@@ -4868,16 +5021,17 @@ void ParamGet::ParamGetCommon::createLoadForShareFirstVal(IRBuilder<> &Builder)
 {
 	for(auto valitr = ShareFirstValMap.begin(); valitr != ShareFirstValMap.end(); ++valitr)
 	{
-		unsigned align;
-		//calc align // this is temporary implement, please make this process better
-		if( PointerType* PT = dyn_cast<PointerType>( valitr->second->getType() ) )
-		{
-			align = calcAlignOfType( PT->getElementType() );
+		Type *LoadTy = inferPointerType(valitr->second);
+		if (!LoadTy) {
+			errs()<<"[ParamGet] Skip shared-value load: pointee type is unavailable\n";
+			continue;
 		}
+		unsigned align = calcAlignOfType(LoadTy);
 		//create load
 		Value* builtval = dyn_cast<Value>(Builder.CreateAlignedLoad(
+			LoadTy,
 			BuiltValMap.find(valitr->first)->second,
-			align
+			Align(align)
 		));
 		//insert map
 		BuiltValMap.find(valitr->first)->second = builtval;
@@ -4908,7 +5062,7 @@ void ParamGet::ParamGetCommon::createStoreForShareAfterLoop(IRBuilder<> &Builder
 		Builder.CreateAlignedStore(
 			SrcVal,
 			AllocaVal,
-			calcAlignOfType( SrcVal->getType() )			
+			Align(calcAlignOfType( SrcVal->getType() ))			
 		);
 		//the difference of using lastprivate is
 		//1.lastprivate reflect only the result of last iteration,
@@ -5115,8 +5269,9 @@ void ParamGet::ParamGetCommon::buid_static_initBB(Module &M, IRBuilder<> &Builde
 	OMPParamMap.insert(make_pair(
 		"global_tid",
 		dyn_cast<Value>(Builder.CreateAlignedLoad(
+			Builder.getInt32Ty(),
 			dyn_cast<Value>( &*(Builder.GetInsertBlock()->getParent()->arg_begin()) ),//Argument[0] is global_tid
-			4 // global_tid is always i32 type, So this constant Align(4) is OK.
+			Align(4) // global_tid is always i32 type, So this constant Align(4) is OK.
 		))
 	));
 
@@ -5147,10 +5302,13 @@ void ParamGet::ParamGetCommon::buid_static_initBB(Module &M, IRBuilder<> &Builde
 				//select and store UB minimum of {UB_calc, pupper_Load}
 				Value* UBLoad = dyn_cast<Value>(
 					Builder.CreateAlignedLoad(
+						dyn_cast<AllocaInst>(
+    					OMPParamMap.find("pupper")->second
+						)->getAllocatedType(),
 						OMPParamMap.find("pupper")->second,
 						dyn_cast<AllocaInst>( 
 							OMPParamMap.find("pupper")->second
-							)->getAlignment()
+							)->getAlign()
 						)
 					);
 				//OMPParamMap.insert(make_pair("pupper_Load",UBLoad));
@@ -5193,7 +5351,7 @@ void ParamGet::ParamGetCommon::buid_static_initBB(Module &M, IRBuilder<> &Builde
 				Builder.CreateAlignedStore(
 					UBLoad,
 					OMPParamMap.find("pupper")->second,
-					dyn_cast<AllocaInst>( OMPParamMap.find("pupper")->second )->getAlignment()
+					dyn_cast<AllocaInst>( OMPParamMap.find("pupper")->second )->getAlign()
 				); 	//Store is for the case if pupper_Load is higher than UB_calc
 
 
@@ -5204,10 +5362,13 @@ void ParamGet::ParamGetCommon::buid_static_initBB(Module &M, IRBuilder<> &Builde
 				//Load LB
 				Value* LBLoad = dyn_cast<Value>(
 					Builder.CreateAlignedLoad(
+						dyn_cast<AllocaInst>(
+    					OMPParamMap.find("plower")->second
+						)->getAllocatedType(),
 						OMPParamMap.find("plower")->second,
 						dyn_cast<AllocaInst>( 
 							OMPParamMap.find("plower")->second
-							)->getAlignment()
+							)->getAlign()
 						)
 					);
 				OMPParamMap.insert(make_pair("plower_Load",LBLoad));
@@ -5267,7 +5428,7 @@ void ParamGet::ParamGetCommon::buid_static_initBB(Module &M, IRBuilder<> &Builde
 					Builder.CreateAlignedStore(
 						castedLBLoad,
 						OMPParamMap.find("plower")->second,
-						dyn_cast<AllocaInst>( OMPParamMap.find("plower")->second )->getAlignment()
+						dyn_cast<AllocaInst>( OMPParamMap.find("plower")->second )->getAlign()
 					); 	//Store is for the case if pupper_Load is higher than UB_calc					
 				}
 				OMPParamMap.insert(make_pair("plower_of_loop_counter",castedLBLoad));
@@ -5377,10 +5538,13 @@ void ParamGet::ParamGetCommon::buid_static_initBB(Module &M, IRBuilder<> &Builde
 				Value* LBLoad;
 				LBLoad = dyn_cast<Value>(
 					Builder.CreateAlignedLoad(
+						dyn_cast<AllocaInst>(
+							OMPParamMap.find("plower")->second
+							)->getAllocatedType(),
 						OMPParamMap.find("plower")->second,
 						dyn_cast<AllocaInst>( 
 							OMPParamMap.find("plower")->second
-							)->getAlignment()
+							)->getAlign()
 						)
 					);
 				OMPParamMap.insert(make_pair("plower_Load",LBLoad));
@@ -5431,10 +5595,13 @@ void ParamGet::ParamGetCommon::buid_static_initBB(Module &M, IRBuilder<> &Builde
 
 				Value* UBLoad = dyn_cast<Value>(
 					Builder.CreateAlignedLoad(
+						dyn_cast<AllocaInst>(
+							OMPParamMap.find("pupper")->second
+							)->getAllocatedType(),
 						OMPParamMap.find("pupper")->second,
 						dyn_cast<AllocaInst>( 
 							OMPParamMap.find("pupper")->second
-							)->getAlignment()
+							)->getAlign()
 						)
 					);
 				OMPParamMap.insert(make_pair("pupper_Load",UBLoad));
@@ -5491,8 +5658,10 @@ void ParamGet::ParamGetCommon::buildPlowerLoad(IRBuilder<> &Builder, string load
 	if( OMPParamMap.find("plower_Load_in_Loop") == OMPParamMap.end() ){
 		Value* plowerV = OMPParamMap.find("plower")->second;
 		plowerLoad = dyn_cast<Value>(
-			Builder.CreateAlignedLoad(plowerV, 
-				dyn_cast<AllocaInst>(plowerV)->getAlignment())
+			Builder.CreateAlignedLoad(
+				dyn_cast<AllocaInst>(plowerV)->getAllocatedType(),
+				plowerV, 
+				dyn_cast<AllocaInst>(plowerV)->getAlign())
 		);
 		OMPParamMap.insert(make_pair("plower_Load_in_Loop",plowerLoad));
 		//(debug)
@@ -5841,7 +6010,7 @@ void ParamGet::ParamGetCommon::buildCapturedInstVector(Module &M, IRBuilder<> &B
 						Value* SrcVal;
 						if( I->getOperand(0)->hasName() )
 						{
-							SrcVal = BuiltValMap.find( I->getOperand(0)->getName() )->second;
+							SrcVal = BuiltValMap.find( I->getOperand(0)->getName().str() )->second;
 						}else
 						{
 							SrcVal = I->getOperand(0);
@@ -6270,9 +6439,9 @@ void ParamGet::ParamGetCommon::initializeUndefinedPrivate(IRBuilder<> &IRBuilder
 		if( dyn_cast<PHINode>(priV) ){
 			continue;
 		}
-		if( dyn_cast<AllocaInst>(priV) )
+		if( auto *AI = dyn_cast<AllocaInst>(priV) )
 		{
-			privateType = privateType->getPointerElementType();
+			privateType = AI->getAllocatedType();
 		}
 		if(BuiltValMap.find(privateName) == BuiltValMap.end())
 		{
@@ -6295,9 +6464,14 @@ void ParamGet::ParamGetCommon::replaceCounterWithGEP(IRBuilder<> &Builder,
 	//get base ptr
 	//get current loop counter
 	Value* CurLB = OMPParamMap.find("plower_Load_in_Loop")->second;
+	Type *ElementTy = inferPointerType(InitOri);
+	if (!ElementTy) {
+		errs()<<"[ParamGet] Cannot rebuild pointer loop counter: pointee type is unavailable\n";
+		return;
+	}
 	//create GEP inst
 	Value* GEPVal = Builder.CreateInBoundsGEP(
-		InitOri->getType()->getPointerElementType(),
+		ElementTy,
 		InitOri,
 		CurLB
 		);
@@ -6323,8 +6497,10 @@ void ParamGet::ParamGetCommon::replaceCounterWithGEP(IRBuilder<> &Builder,
 
 //####################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
 
-void ParamGet::ParamGetCommon::buildLocalLoopExitCondition(IRBuilder<> Builder)
+void ParamGet::ParamGetCommon::buildLocalLoopExitCondition(IRBuilder<> &Builder)
 {
+	IRBuilderBase::InsertPointGuard IPGuard(Builder);
+
 	Instruction* InitInst = dyn_cast<Instruction>(LoopExpr.find("init")->second);
 	bool CondUsesInitAfterIncr = false;
 	Instruction* CondVal = dyn_cast<Instruction>(LoopExpr.find("cond")->second);
@@ -6343,8 +6519,9 @@ void ParamGet::ParamGetCommon::buildLocalLoopExitCondition(IRBuilder<> Builder)
 		Value* pupperMemory = OMPParamMap.find("pupper")->second;
 		UBValue = dyn_cast<Value>(
 			Builder.CreateAlignedLoad(
+				dyn_cast<AllocaInst>( pupperMemory )->getAllocatedType(),
 				pupperMemory,
-				dyn_cast<AllocaInst>( pupperMemory )->getAlignment()
+				dyn_cast<AllocaInst>( pupperMemory )->getAlign()
 		));
 		OMPParamMap.insert(make_pair("pupper_Load_in_Loop", UBValue));
 	}
@@ -6442,8 +6619,10 @@ void ParamGet::ParamGetCommon::buildLocalLoopExitCondition(IRBuilder<> Builder)
 	buildval->print(errs()); errs()<<"\n";
 }	
 
-Value* ParamGet::ParamGetCommon::getThreadLocalLoopCounter(IRBuilder<> Builder)
+Value* ParamGet::ParamGetCommon::getThreadLocalLoopCounter(IRBuilder<> &Builder)
 {
+	IRBuilderBase::InsertPointGuard IPGuard(Builder);
+
 	Instruction* InitInst = dyn_cast<Instruction>(LoopExpr.find("init")->second);
 	bool CondUsesInitAfterIncr = false;
 	Instruction* CondVal = dyn_cast<Instruction>(LoopExpr.find("cond")->second);
@@ -6511,8 +6690,10 @@ Value* ParamGet::ParamGetCommon::getThreadLocalLoopCounter(IRBuilder<> Builder)
 	return nullptr;
 }
 
-void ParamGet::ParamGetCommon::buildLocalLoopIncrement(IRBuilder<> Builder,Instruction* I)
+void ParamGet::ParamGetCommon::buildLocalLoopIncrement(IRBuilder<> &Builder,Instruction* I)
 {
+	IRBuilderBase::InsertPointGuard IPGuard(Builder);
+
 	Instruction* InitInst = dyn_cast<Instruction>( LoopExpr.find("init")->second );
 	Value* LoopCountVal;
 
@@ -6557,7 +6738,7 @@ void ParamGet::ParamGetCommon::buildLocalLoopIncrement(IRBuilder<> Builder,Instr
 				OMPParamMap.find("plower")->second,
 				dyn_cast<AllocaInst>( 
 					OMPParamMap.find("plower")->second
-					)->getAlignment()
+					)->getAlign()
 			);
 		//Condition Judge
 		// BuiltValMap.insert( 
@@ -6658,7 +6839,7 @@ void ParamGet::ParamGetCommon::buildStoreToOMPVar(IRBuilder<> &Builder)
 			OMPParamMap.find("plower")->second,
 			dyn_cast<AllocaInst>( 
 				OMPParamMap.find("plower")->second
-				)->getAlignment()
+				)->getAlign()
 		);
 
 	// //pupper 
@@ -6667,7 +6848,7 @@ void ParamGet::ParamGetCommon::buildStoreToOMPVar(IRBuilder<> &Builder)
 	// 			OMPParamMap.find("UB_calc")->second,
 	// 			dyn_cast<AllocaInst>( 
 	// 				OMPParamMap.find("UB_calc")->second
-	// 				)->getAlignment()
+	// 				)->getAlign()
 	// 		)
 	// 	);
 	Builder.CreateAlignedStore(
@@ -6675,7 +6856,7 @@ void ParamGet::ParamGetCommon::buildStoreToOMPVar(IRBuilder<> &Builder)
 		OMPParamMap.find("pupper")->second,
 		dyn_cast<AllocaInst>( 
 			OMPParamMap.find("pupper")->second
-			)->getAlignment()
+			)->getAlign()
 		);
 
 	//pstride
@@ -6684,7 +6865,7 @@ void ParamGet::ParamGetCommon::buildStoreToOMPVar(IRBuilder<> &Builder)
 		OMPParamMap.find("pstride")->second,
 		dyn_cast<AllocaInst>( 
 			OMPParamMap.find("pstride")->second
-			)->getAlignment()
+			)->getAlign()
 		);
 
 	//plastiter
@@ -6693,7 +6874,7 @@ void ParamGet::ParamGetCommon::buildStoreToOMPVar(IRBuilder<> &Builder)
 		OMPParamMap.find("plastiter")->second,
 		dyn_cast<AllocaInst>( 
 			OMPParamMap.find("plastiter")->second
-			)->getAlignment()
+			)->getAlign()
 		);
 }
 
@@ -8228,7 +8409,7 @@ void ParamGet::ParamGetCommon::captureForIntrinsicMetadata(Module &M, IRBuilder<
 							//handle String Metadata
 							if( MDString* MDS = dyn_cast<MDString>(MD) )
 							{
-								string metastr = MDS->getString();	
+								string metastr = MDS->getString().str();	
 								//(debug)
 								errs()<<"handling: " << metastr << "\n";
 								handleClauses(M,Builder,metastr,targetLoop,II);
@@ -8389,12 +8570,16 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 					//we specially handle Argument
 					//this is because Argument is actually a load of alloca
 				{
-					switch(priTy->getPointerElementType()->getTypeID())
+					Type *PriElementTy = inferPointerType(priV);
+					if (!PriElementTy)
+						continue;
+					switch(PriElementTy->getTypeID())
 					{
 						//if composite type, we pass as it is.
 						case Type::TypeID::StructTyID:
 						case Type::TypeID::ArrayTyID:
-						case Type::TypeID::VectorTyID:
+						case Type::TypeID::FixedVectorTyID:
+						case Type::TypeID::ScalableVectorTyID:
 							break;
 						default:
 							if(true){
@@ -8406,7 +8591,7 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 								Instruction* firstI = &*(firstBB->begin());
 								Builder.SetInsertPoint(firstI);
 								AllocaInst* AI = Builder.CreateAlloca(priTy);
-								AI->setAlignment(align);//this pointer type is 64bits 
+								AI->setAlignment(Align(align));//this pointer type is 64bits 
 								if(Value* AllocaVal = dyn_cast<Value>(AI))
 								{
 									//store first value to alloca
@@ -8414,7 +8599,7 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 									Builder.CreateAlignedStore(
 										priV,
 										AllocaVal,
-										align
+										Align(align)
 									);
 									//Function argument is replaced with alloca of the firstprivate variable
 									FuncArgumentMap.find(*stritr)->second = AllocaVal;
@@ -8561,7 +8746,7 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 
 						Type* priTy = priV->getType();
 						AllocaInst* AI = Builder.CreateAlloca(priTy);
-						AI->setAlignment( calcAlignOfType(priTy) );
+						AI->setAlignment( Align(calcAlignOfType(priTy)) );
 						AI->setName(*stritr + ".LastReturnAddress");
 
 						LastPrivateValMap.insert(make_pair(
@@ -8662,7 +8847,7 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 
 										Type* priTy = priV->getType();
 										AllocaInst* AI = Builder.CreateAlloca(priTy);
-										AI->setAlignment( calcAlignOfType(priTy) );
+										AI->setAlignment( Align(calcAlignOfType(priTy)) );
 										AI->setName(*stritr + ".LastReturnAddress");//this is only appear in IR
 
 										//*stritr is modified here
@@ -8710,12 +8895,16 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 					//we specially handle Argument
 					//this is because Argument is actually a load of alloca
 				{
-					switch(priTy->getPointerElementType()->getTypeID())
+					Type *PriElementTy = inferPointerType(priV);
+					if (!PriElementTy)
+						continue;
+					switch(PriElementTy->getTypeID())
 					{
 						//if composite type, we pass as it is.
 						case Type::TypeID::StructTyID:
 						case Type::TypeID::ArrayTyID:
-						case Type::TypeID::VectorTyID:
+						case Type::TypeID::FixedVectorTyID:
+						case Type::TypeID::ScalableVectorTyID:
 							break;
 						default:
 							if(true){
@@ -8727,7 +8916,7 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 								Instruction* firstI = &*(firstBB->begin());
 								Builder.SetInsertPoint(firstI);
 								AllocaInst* AI = Builder.CreateAlloca(priTy);
-								AI->setAlignment(align);//this pointer type is 64bits 
+								AI->setAlignment(Align(align));//this pointer type is 64bits 
 								if(Value* AllocaVal = dyn_cast<Value>(AI))
 								{
 									//store first value to alloca
@@ -8735,7 +8924,7 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 									Builder.CreateAlignedStore(
 										priV,
 										AllocaVal,
-										align
+										Align(align)
 									);
 									//Function argument is replaced with alloca of the firstprivate variable
 									FuncArgumentMap.find(*stritr)->second = AllocaVal;
@@ -9243,7 +9432,7 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 				Type* RedValTy = AI->getAllocatedType();
 				AI->setName( redname + "_Arg" );
 				unsigned align = calcAlignOfType(RedValTy);
-				AI->setAlignment(align);
+				AI->setAlignment(Align(align));
 
 				Value* RedValArg = dyn_cast<Value>(AI);
 				FuncArgumentMap.insert(make_pair(
@@ -9282,9 +9471,9 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 			valitr != AllocaToInitMap.end(); ++valitr)
 		{
 			unsigned align = 4;
-			Type* RedVarTy = dyn_cast<PointerType>( 
-				valitr->second->getType() 
-			)->getElementType();
+			Type* RedVarTy = inferReductionType(valitr->second);
+			if (!RedVarTy)
+				continue;
 			if( RedVarTy->isIntegerTy(64) || RedVarTy->isPointerTy() || RedVarTy->isDoubleTy() )
 			{
 				align = 8;
@@ -9327,7 +9516,7 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 			Builder.CreateAlignedStore(
 				InitialV,
 				valitr->second,
-				align
+				Align(align)
 			);
 
 		}//end of AllocaToInitMap itr
@@ -9659,7 +9848,7 @@ void ParamGet::ParamGetCommon::transformScalars(IRBuilder<> &Builder)
 				//set inert point to function's first instruction
 				Builder.SetInsertPoint( &*((&*Builder.GetInsertBlock()->getParent()->begin())->begin()) );
 				AllocaInst* AI = Builder.CreateAlloca( argTy );
-				AI->setAlignment( calcAlignOfType(argTy) );
+				AI->setAlignment( Align(calcAlignOfType(argTy) ));
 
 				//search insert point again
 				Builder.SetInsertPoint( InsertPointInst );
@@ -9668,7 +9857,7 @@ void ParamGet::ParamGetCommon::transformScalars(IRBuilder<> &Builder)
 				Builder.CreateAlignedStore( 
 					argVal,
 					AI,
-					AI->getAlignment()
+					AI->getAlign()
 				);
 				buildval = dyn_cast<Value>(AI);
 			}
@@ -9776,8 +9965,9 @@ void ParamGet::ParamGetCommon::retransformScalars(IRBuilder<> &Builder)
 			case Type::TypeID::PPC_FP128TyID:
 				//create load for 128bit scalar passed by alloca
 				buildval = dyn_cast<Value>(	Builder.CreateAlignedLoad(
+					OrigTy,
 					argVal,
-					calcAlignOfType(OrigTy)
+					Align(calcAlignOfType(OrigTy))
 				));
 				transformflag = true;
 				//BuiltValMap.find(str)->second = buildval;
@@ -9823,7 +10013,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 	Builder.CreateAlignedStore(
 		BuiltValMap.find(ReductionValMap.begin()->first + "_Local")->second,
 		BC,
-		8 // ReductionValMap's val is Pointer so Store is always 8
+		Align(8) // ReductionValMap's val is Pointer so Store is always 8
 	);
 
 
@@ -9842,6 +10032,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 		Idx.push_back(Builder.getInt64(redcounter++));
 		ArrayRef<Value*> IdxList(Idx);
 		Value* GEPVal = Builder.CreateInBoundsGEP(
+			cast<AllocaInst>(RedList)->getAllocatedType(),
 			RedList,
 			IdxList
 		);
@@ -9854,7 +10045,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 		Builder.CreateAlignedStore(
 			BuiltValMap.find(reditr->first + "_Local")->second,
 			BC,
-			8// ReductionValMap's val is Pointer, So Store is always 8 alignment
+			Align(8)// ReductionValMap's val is Pointer, So Store is always 8 alignment
 		);
 	}
 	// reditr end
@@ -9908,9 +10099,10 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 	for(auto reditr : ReductionValMap)
 	{
 		string reductionName = reditr.first;
-		Type* RedVarTy = dyn_cast<PointerType>( 
-			BuiltValMap.find(reductionName + "_Local")->second->getType() 
-		)->getElementType();
+		Type* RedVarTy = inferReductionType(
+			BuiltValMap.find(reductionName + "_Local")->second);
+		if (!RedVarTy)
+			continue;
 		unsigned align = calcAlignOfType(RedVarTy);
 		unsigned bitwidth = align << 3;
 
@@ -9963,12 +10155,14 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 
 					//0. Load "RedVar in Arg" and "RedVar in body"
 					LoadValues[0] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						BuiltValMap.find( reductionName + "_Arg" )->second,
-						align
+						Align(align)
 					));
 					LoadValues[1] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						BuiltValMap.find( reductionName + "_Local" )->second,
-						align
+						Align(align)
 					));
 					//1. [RedOP] "RedVar in Arg", "RedVar in body" 
 					Value* SrcVal;
@@ -10030,7 +10224,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 					Builder.CreateAlignedStore(
 						SrcVal,
 						BuiltValMap.find( reductionName + "_Arg" )->second,
-						align
+						Align(align)
 					);
 				}
 				break;
@@ -10041,8 +10235,9 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 					Value* LoadValues[2];		
 					//0.Load "RedVar in Arg"
 					LoadValues[0] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						BuiltValMap.find( reductionName + "_Arg" )->second,
-						align
+						Align(align)
 					));
 					//1.ICmp ne 0., 0
 					Value* CmpVal1;
@@ -10064,8 +10259,9 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 
 					//2.Load "RedVar in body"
 					LoadValues[1] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						BuiltValMap.find( reductionName + "_Local" )->second,
-						align
+						Align(align)
 					));
 
 					//(debug)
@@ -10106,7 +10302,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 					Builder.CreateAlignedStore(
 						SrcVal,
 						BuiltValMap.find( reductionName + "_Arg" )->second,
-						align									
+						Align(align)									
 					);
 					//--------------------------------
 				}
@@ -10119,12 +10315,14 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 					//0.Load "RedVar in Arg" and "RedVar in body"	
 					Value* LoadValues[2];		
 					LoadValues[0] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						BuiltValMap.find( reductionName + "_Arg" )->second,
-						align
+						Align(align)
 					));
 					LoadValues[1] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						BuiltValMap.find( reductionName + "_Local" )->second,
-						align
+						Align(align)
 					));
 					//1.or "RedVar in Arg", "RedVar in body" 
 					Value* OpVal = Builder.CreateOr(
@@ -10158,7 +10356,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 					Builder.CreateAlignedStore(
 						SrcVal,
 						BuiltValMap.find( reductionName + "_Arg" )->second,
-						align									
+						Align(align)									
 					);
 					//--------------------------------
 				}
@@ -10171,12 +10369,14 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 					//0.Load "RedVar in Arg" and "RedVar in body"	
 					Value* LoadValues[2];		
 					LoadValues[0] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						BuiltValMap.find( reductionName + "_Arg" )->second,
-						align
+						Align(align)
 					));
 					LoadValues[1] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						BuiltValMap.find( reductionName + "_Local" )->second,
-						align
+						Align(align)
 					));
 					//1.[fcmp or icmp] [ogt, sgt, ugt] "RedVar in Arg", "RedVar in body"
 					//determine the predicate
@@ -10233,7 +10433,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 					Builder.CreateAlignedStore(
 						newRedVal,
 						BuiltValMap.find( reductionName + "_Arg" )->second,
-						align
+						Align(align)
 					);
 				}	
 			default:
@@ -10256,9 +10456,10 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 	for(auto reditr : ReductionValMap)
 	{
 		string reductionName = reditr.first;
-		Type* RedVarTy = dyn_cast<PointerType>( 
-			BuiltValMap.find(reductionName + "_Local")->second->getType() 
-		)->getElementType();
+		Type* RedVarTy = inferReductionType(
+			BuiltValMap.find(reductionName + "_Local")->second);
+		if (!RedVarTy)
+			continue;
 		unsigned align = calcAlignOfType(RedVarTy);
 		unsigned bitwidth = calcSizeOfType(RedVarTy);
 
@@ -10306,16 +10507,18 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 			}
 			// 		2. load atomicly (monotonic) from 1.
 			LoadInst* LI = Builder.CreateAlignedLoad(
+				Builder.getIntNTy(bitwidth << 3),
 				RedargVal,
-				align
+				Align(align)
 			);
 			LI->setAtomic( AtomicOrdering::Monotonic );	//llvm/Support/AtomicOrdering.h
 			LoadValues[1] = dyn_cast<Value>( LI );
 
 			// 		3. load from "RedVar in body"
 			LoadValues[0] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+				RedVarTy,
 				BuiltValMap.find( reductionName + "_Local" )->second,
-				align
+				Align(align)
 			));
 			// 		if RedOp is &&
 			if( reditr.second.second == ParamGetCommon::reduction_operator::and_and )
@@ -10592,6 +10795,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 					/*Value* Ptr*/RedargVal,
 					/*Value* Cmp*/RedPHIVal,
 					/*Value* New*/ResultVal,
+					 MaybeAlign(align),
 					/*AtomicOrdering SuccessOrdering*/AtomicOrdering::Monotonic,
 					/*AtomicOrdering FailureOrdering*/AtomicOrdering::Monotonic
 					/*SyncScope::ID SSID=SyncScope::System*/
@@ -10638,15 +10842,17 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 		{	// 	if reditr.second is Int and (operator is +,-,&,|,^)
 			// 		1. load "RedVar in body"
 			Value* LoadVal = Builder.CreateAlignedLoad(
+				RedVarTy,
 				BuiltValMap.find(reductionName+"_Local")->second,
-				align
+				Align(align)
 			);
 			Value* argVal = BuiltValMap.find(reditr.first + "_Arg")->second;
 			if( RedVarTy->isVectorTy() )
 			{
 				argVal = Builder.CreateAlignedLoad(
+					RedVarTy,
 					argVal,
-					align
+					Align(align)
 				);
 			}
 
@@ -10707,6 +10913,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 							/*AtomicRMWInst::BinOp Op*/AtomicRMWInst::BinOp::Add,
 							/*Value* Ptr*/argVal,
 							/*Value* Val*/LoadVal,
+							/*MaybeAlign Align*/MaybeAlign(align),
 							/*AtomicOrdering Ordering*/AtomicOrdering::Monotonic
 							/*SyncScope::ID SSID=SyncScope::System*/
 						);
@@ -10717,6 +10924,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 							/*AtomicRMWInst::BinOp Op*/AtomicRMWInst::BinOp::And,
 							/*Value* Ptr*/argVal,
 							/*Value* Val*/LoadVal,
+							/*MaybeAlign Align*/MaybeAlign(align),
 							/*AtomicOrdering Ordering*/AtomicOrdering::Monotonic
 							/*SyncScope::ID SSID=SyncScope::System*/
 						);
@@ -10726,6 +10934,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 							/*AtomicRMWInst::BinOp Op*/AtomicRMWInst::BinOp::Or,
 							/*Value* Ptr*/argVal,
 							/*Value* Val*/LoadVal,
+							/*MaybeAlign Align*/MaybeAlign(align),
 							/*AtomicOrdering Ordering*/AtomicOrdering::Monotonic
 							/*SyncScope::ID SSID=SyncScope::System*/
 						);
@@ -10736,6 +10945,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 							/*AtomicRMWInst::BinOp Op*/AtomicRMWInst::BinOp::Xor,
 							/*Value* Ptr*/argVal,
 							/*Value* Val*/LoadVal,
+							/*MaybeAlign Align*/MaybeAlign(align),
 							/*AtomicOrdering Ordering*/AtomicOrdering::Monotonic
 							/*SyncScope::ID SSID=SyncScope::System*/
 						);
@@ -10800,8 +11010,9 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 	// 2. load from 1. //atomic
 	LoadValues[0] = dyn_cast<Value>(
 		Builder.CreateAlignedLoad(
+			BCSrc->getType(),
 			BCSrc,
-			8// Pointer Alignment is always 8
+			Align(8)// Pointer Alignment is always 8
 		)
 	);
 	// 3. bitcast Arg[0] to reditr->second->getType()->getPointerTo()
@@ -10812,8 +11023,9 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 	// 4. load from 3.
 	LoadValues[1] = dyn_cast<Value>(
 		Builder.CreateAlignedLoad(
+			BCSrc->getType(),
 			BCSrc,
-			8// Pointer Alignment is always 8
+			Align(8)// Pointer Alignment is always 8
 		)
 	);
 	ArgLoadValsMap.insert(make_pair(
@@ -10849,8 +11061,9 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 		// 7. load from 6.
 		LoadValues[0] = dyn_cast<Value>(
 			Builder.CreateAlignedLoad(
+				BCSrc->getType(),
 				BCSrc,
-				8// Pointer Alignment is always 8
+				Align(8)// Pointer Alignment is always 8
 			)
 		);
 
@@ -10869,8 +11082,9 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 		// 10. load from 9.
 		LoadValues[1] = dyn_cast<Value>(
 			Builder.CreateAlignedLoad(
+				BCSrc->getType(),
 				BCSrc,
-				8// Pointer Alignment is always 8
+				Align(8)// Pointer Alignment is always 8
 			)
 		);
 
@@ -10891,9 +11105,8 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 		unsigned align = 4;
 		unsigned bitwidth = 32; // used in and_and , or_or
 		string reductionName = reditr.first;
-		Type* RedVarTy = dyn_cast<PointerType>( 
-			BuiltValMap.find(reductionName + "_Local")->second->getType() 
-		)->getElementType();
+		Type* RedVarTy = inferReductionType(
+			BuiltValMap.find(reductionName + "_Local")->second);
 
 		if(!RedVarTy)
 		{
@@ -10928,13 +11141,15 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 
 					// 	11. load from 4.(or 10.)
 					LoadValues[0] = Builder.CreateAlignedLoad(
+						RedVarTy,
 						ArgLoadValsMap.find(reductionName)->second.second,
-						align
+						Align(align)
 					);			
 					// 	12. load from 2.(or 7.)
 					LoadValues[1] = Builder.CreateAlignedLoad(
+						RedVarTy,
 						ArgLoadValsMap.find(reductionName)->second.first,
-						align
+						Align(align)
 					);			
 					// 	13. Reduction-operator 12., 11.
 					Value* SrcVal;
@@ -10997,7 +11212,7 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 					Builder.CreateAlignedStore(
 						SrcVal,
 						ArgLoadValsMap.find(reductionName)->second.second,
-						align
+						Align(align)
 					);
 				}
 				break;
@@ -11008,8 +11223,9 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 				{
 					// 	11. Load from 4.(or 10.)
 					LoadValues[0] = Builder.CreateAlignedLoad(
+						RedVarTy,
 						ArgLoadValsMap.find(reductionName)->second.second,
-						align
+						Align(align)
 					);						
 					// 	12. ICmp eq 11., 0
 					Value* CmpVal;
@@ -11042,8 +11258,9 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 					Builder.SetInsertPoint(rhsBB	);
 					// 	14. Load from 2.(or 7.)
 					LoadValues[1] = Builder.CreateAlignedLoad(
+						RedVarTy,
 						ArgLoadValsMap.find(reductionName)->second.first,
-						align
+						Align(align)
 					);			
 					// 	15. ICmp ne 14., 0
 					if( RedVarTy->isDoubleTy() || RedVarTy->isFloatTy() )
@@ -11095,7 +11312,7 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 					Builder.CreateAlignedStore(
 						dyn_cast<Value>(PHIN),
 						ArgLoadValsMap.find(reductionName)->second.second,
-						align
+						Align(align)
 					);
 				}
 				break;
@@ -11108,12 +11325,14 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 					//0.Load "RedVar in Arg" and "RedVar in body"	
 					Value* LoadValues[2];		
 					LoadValues[0] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						ArgLoadValsMap.find( reductionName )->second.second,
-						align
+						Align(align)
 					));	
 					LoadValues[1] = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						RedVarTy,
 						ArgLoadValsMap.find( reductionName )->second.first,
-						align
+						Align(align)
 					));
 					//1.[fcmp or icmp] [ogt, sgt, ugt] "RedVar in Arg", "RedVar in body"
 					//determine the predicate
@@ -11171,7 +11390,7 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 					Builder.CreateAlignedStore(
 						newRedVal,
 						ArgLoadValsMap.find(reductionName)->second.second,
-						align
+						Align(align)
 					);	
 				}
 
@@ -11287,13 +11506,18 @@ void ParamGet::ParamGetCommon::createStoreForLastPrivate(IRBuilder<> &Builder)
 		Type* judgeTy = priV->getType();
 		if( dyn_cast<PointerType>(priV->getType()) )
 		{
-			judgeTy = priV->getType()->getPointerElementType();
+			judgeTy = inferPointerType(priV);
+			if (!judgeTy) {
+				errs()<<"[ParamGet] Skip lastprivate value: pointee type is unavailable\n";
+				continue;
+			}
 		}
 		switch( judgeTy->getTypeID() )
 		{
 			case Type::TypeID::StructTyID:
 			case Type::TypeID::ArrayTyID:
-			case Type::TypeID::VectorTyID:
+			case Type::TypeID::FixedVectorTyID:
+			case Type::TypeID::ScalableVectorTyID:
 				if(true)//this process is same to "else" process 
 				{
 					PHINode* PHIN = Builder.CreatePHI( SrcVal->getType(), 2 );
@@ -11315,8 +11539,9 @@ void ParamGet::ParamGetCommon::createStoreForLastPrivate(IRBuilder<> &Builder)
 				}else
 				{					
 					SrcVal = dyn_cast<Value>(Builder.CreateAlignedLoad(
+						priV->getType(),
 						SrcVal,
-						calcAlignOfType(priV->getType())
+						Align(calcAlignOfType(priV->getType()))
 					));	
 				}
 				break;
@@ -11336,8 +11561,9 @@ void ParamGet::ParamGetCommon::createStoreForLastPrivate(IRBuilder<> &Builder)
 
 	//condition branch to lastprivate_store_BB
 	Value* LoadVal = dyn_cast<Value>(Builder.CreateAlignedLoad(
+		dyn_cast<AllocaInst>( plastiterVal )->getAllocatedType(),
 		plastiterVal,
-		dyn_cast<AllocaInst>( plastiterVal )->getAlignment()
+		dyn_cast<AllocaInst>( plastiterVal )->getAlign()
 	));
 
 	//(debug)
@@ -11393,7 +11619,7 @@ void ParamGet::ParamGetCommon::createStoreForLastPrivate(IRBuilder<> &Builder)
 
 		//memcpy or store
 		unsigned align = calcAlignOfType(SrcVal->getType());
-		Value* OrigPriV;
+		Value* OrigPriV = nullptr;
 		if( FuncArgumentMap.find(str) != FuncArgumentMap.end() )
 		{
 			OrigPriV = FuncArgumentMap.find(str)->second;
@@ -11401,17 +11627,22 @@ void ParamGet::ParamGetCommon::createStoreForLastPrivate(IRBuilder<> &Builder)
 		{
 			OrigPriV = valitr->second;
 		}
-		Type* OrigPriTy = OrigPriV->getType()->getPointerElementType();
+		Type* OrigPriTy = inferPointerType(OrigPriV);
+		if (!OrigPriTy) {
+			errs()<<"[ParamGet] Skip lastprivate store: pointee type is unavailable\n";
+			continue;
+		}
 
 		switch(OrigPriTy->getTypeID())
 		{
 			case Type::TypeID::StructTyID:
 			case Type::TypeID::ArrayTyID:
-			case Type::TypeID::VectorTyID:
+			case Type::TypeID::FixedVectorTyID:
+			case Type::TypeID::ScalableVectorTyID:
 				//align get
 				if( AllocaInst* AI = dyn_cast<AllocaInst>(OrigPriV) )
 				{
-					align = AI->getAlignment();
+					align = AI->getAlign().value();
 				}else if( GlobalVariable* GV = dyn_cast<GlobalVariable>(OrigPriV) )
 				{
 					align = GV->getAlignment();
@@ -11447,9 +11678,9 @@ void ParamGet::ParamGetCommon::createStoreForLastPrivate(IRBuilder<> &Builder)
 					errs()<<"str "<<str<<"\n";
 					Builder.CreateMemCpy(
 						/*Value *Dst*/DstVal,
-						/*unsigned DstAlign*/align,
+						/*MaybeAlign DstAlign*/MaybeAlign(align),
 						/*Value *Src*/SrcVal,
-						/*unsigned SrcAlign*/align,
+						/*MaybeAlign SrcAlign*/MaybeAlign(align),
 						/*uing64_t Size*/TypeSize
 					);
 				}
@@ -11458,7 +11689,7 @@ void ParamGet::ParamGetCommon::createStoreForLastPrivate(IRBuilder<> &Builder)
 				Builder.CreateAlignedStore(
 					SrcVal,
 					DstVal,
-					align
+					Align(align)
 				);
 				break;
 
@@ -11593,11 +11824,24 @@ unsigned int ParamGet::ParamGetCommon::calcSizeOfType(Type* priT)
 			}
 			break;
 		case Type::TypeID::ArrayTyID:
-		case Type::TypeID::VectorTyID:
-			if( SequentialType* ST = dyn_cast<SequentialType>(priT)  )
+			if( auto *AT = dyn_cast<ArrayType>(priT) )
 			{
-				TypeSize = calcSizeOfType( ST->getElementType() );
-				TypeSize = TypeSize * ST->getNumElements();
+				TypeSize = calcSizeOfType( AT->getElementType() );
+				TypeSize = TypeSize * AT->getNumElements();
+			}
+			break;
+		case Type::TypeID::FixedVectorTyID:
+			if( FixedVectorType* FVT = dyn_cast<FixedVectorType>(priT)  )
+				{
+					TypeSize = calcSizeOfType( FVT->getElementType() );
+					TypeSize = TypeSize * FVT->getNumElements();
+				}
+			break;
+		case Type::TypeID::ScalableVectorTyID:
+			if( ScalableVectorType* SVT = dyn_cast<ScalableVectorType>(priT)  )
+			{
+				TypeSize = calcSizeOfType( SVT->getElementType() );
+				TypeSize = TypeSize * SVT->getElementCount().getKnownMinValue();
 			}
 			break;
 		case Type::TypeID::X86_FP80TyID:
@@ -11681,7 +11925,8 @@ unsigned int ParamGet::ParamGetCommon::calcAlignOfType(Type* priT)
 		case Type::TypeID::ArrayTyID:
 			TypeAlign = 16;
 			break;
-		case Type::TypeID::VectorTyID:
+		case Type::TypeID::FixedVectorTyID:
+		case Type::TypeID::ScalableVectorTyID:
 			TypeAlign = 16;
 			break;			
 		case Type::TypeID::X86_FP80TyID:
@@ -11732,8 +11977,9 @@ void ParamGet::ParamGetCommon::buildScheduleFinish(Module &M, IRBuilder<> &Build
 			{
 				// 1.load LB and UB
 				Value* LBLoad = dyn_cast<Value>(Builder.CreateAlignedLoad(
+					dyn_cast<AllocaInst>(OMPParamMap.find("plower")->second)->getAllocatedType(),
 					OMPParamMap.find("plower")->second,
-					dyn_cast<AllocaInst>( OMPParamMap.find("plower")->second )->getAlignment()
+					dyn_cast<AllocaInst>( OMPParamMap.find("plower")->second )->getAlign()
 				));
 				Value* UBLoad = OMPParamMap.find("pupper_Load_in_Loop")->second;
 
@@ -11779,8 +12025,10 @@ void ParamGet::ParamGetCommon::buildScheduleFinish(Module &M, IRBuilder<> &Build
 
 				// 5.Load stride
 				Value* StrideLoad = dyn_cast<Value>(Builder.CreateAlignedLoad(
+
+					dyn_cast<AllocaInst>( OMPParamMap.find("pstride")->second )->getAllocatedType(),	
 					OMPParamMap.find("pstride")->second,
-					dyn_cast<AllocaInst>( OMPParamMap.find("pstride")->second )->getAlignment()
+					dyn_cast<AllocaInst>( OMPParamMap.find("pstride")->second )->getAlign()
 				));
 
 				// 6.Add nsw 5., 3.
@@ -11792,7 +12040,7 @@ void ParamGet::ParamGetCommon::buildScheduleFinish(Module &M, IRBuilder<> &Build
 				Builder.CreateAlignedStore(
 					StridedLB,
 					OMPParamMap.find("plower")->second,
-					dyn_cast<AllocaInst>( OMPParamMap.find("plower")->second )->getAlignment()
+					dyn_cast<AllocaInst>( OMPParamMap.find("plower")->second )->getAlign()
 				);
 
 				// 7.0. Add nsw 5., 4.
@@ -11818,7 +12066,7 @@ void ParamGet::ParamGetCommon::buildScheduleFinish(Module &M, IRBuilder<> &Build
 				Builder.CreateAlignedStore(
 					SelectVal,
 					OMPParamMap.find("pupper")->second,
-					dyn_cast<AllocaInst>( OMPParamMap.find("pupper")->second )->getAlignment()
+					dyn_cast<AllocaInst>( OMPParamMap.find("pupper")->second )->getAlign()
 				);
 
 
@@ -11941,7 +12189,7 @@ void ParamGet::ParamGetCommon::storeReductionResult(IRBuilder<> &Builder, Loop* 
 
 			StoreVal = BuiltValMap.find(redName)->second;
 			AllocaVal = BuiltValMap.find(redName + "_Local")->second;
-			align = dyn_cast<AllocaInst>(AllocaVal)->getAlignment();
+			align = dyn_cast<AllocaInst>(AllocaVal)->getAlign().value();
 			InitialV = getInitialValueForReductionOperand(Builder,targetLoop,StoreVal,ReductionValMap.find(redName)->second.second);
 			// //(debug)
 			// errs()<<"StoreVal: ";
@@ -12004,7 +12252,7 @@ void ParamGet::ParamGetCommon::storeReductionResult(IRBuilder<> &Builder, Loop* 
 				Builder.CreateAlignedStore( 
 					StoreVal,
 					AllocaVal,
-					align
+					Align(align)
 				);
 			}
 		}

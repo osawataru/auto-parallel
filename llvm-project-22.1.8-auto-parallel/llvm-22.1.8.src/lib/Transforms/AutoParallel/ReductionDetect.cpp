@@ -7,6 +7,9 @@ namespace llvm {
   FunctionPass *createReductionDetectPass(){return new ReductionDetect();}
 }
 char ReductionDetect::ID = 0;
+static RegisterPass<ReductionDetect> X(
+    "reductiondetect",
+    "Detect reduction variables for parallel execution.", true, false);
 INITIALIZE_PASS_BEGIN(ReductionDetect,"reductiondetect", "Detect the reduction variables which accumulate values during parallel execution.", true, false)
 INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(DependenceAnalysisWrapperPass)

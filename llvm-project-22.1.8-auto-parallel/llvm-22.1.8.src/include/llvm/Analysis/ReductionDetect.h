@@ -35,9 +35,7 @@ namespace llvm {
 	{
 	public:
 		static char ID;
-		ReductionDetect() : FunctionPass(ID) {
-			 initializeReductionDetectPass(*PassRegistry::getPassRegistry());
-			} 
+		ReductionDetect() : FunctionPass(ID) {}
 
 		void getAnalysisUsage(AnalysisUsage &AU) const override{
 			AU.addRequired<LoopInfoWrapperPass>();

@@ -9,6 +9,9 @@ namespace llvm {
   FunctionPass *createAllPrivateDetectPass(){return new AllPrivateDetect();}
 }
 char AllPrivateDetect::ID = 0;
+static RegisterPass<AllPrivateDetect> X(
+    "allprivatedetect",
+    "Detect private variables for parallel execution.", true, false);
 INITIALIZE_PASS_BEGIN(AllPrivateDetect, "allprivatedetect", "Detect the ;astprivate variables which should independent in parallel execution with the last value after the loop.", true, false)
 INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(DependenceAnalysisWrapperPass)
@@ -36,6 +39,7 @@ bool AllPrivateDetect::runOnFunction(Function &F)
   if( LI->empty() ){ 
     return false; 
   }
+  DI = &getAnalysis<DependenceAnalysisWrapperPass>().getDI();
   DC = &getAnalysis<DependencyCheck>();
   SE = &getAnalysis<ScalarEvolutionWrapperPass>().getSE();
   // startCheck();
@@ -150,7 +154,7 @@ void AllPrivateDetect::checkLoop(Loop* L)
     //   errs()<<"[FirstPrivateDetect] we can't analyze with out full dependency, which can obtain if loop counter's LB, UB, and INC are constant numbers.\n";
     // }
   }
-  
+
   //debug
   errs()<<"### private variables ###\n";
   for(auto mappair : AllPrivateMap){
@@ -167,7 +171,6 @@ void AllPrivateDetect::checkLoop(Loop* L)
   errs()<<"### all private variable check is Over ###\n\n\n";
 
 }
-
 
 //-######################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
 

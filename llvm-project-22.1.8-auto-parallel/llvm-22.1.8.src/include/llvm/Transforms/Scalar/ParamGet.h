@@ -51,7 +51,7 @@ namespace {
 	{
 	public:
 		static char ID;
-		ParamGet() : ModulePass(ID) { initializeParamGetPass(*PassRegistry::getPassRegistry());} 
+		ParamGet() : ModulePass(ID) {}
 
 		void getAnalysisUsage(AnalysisUsage &AU) const override{
 			AU.addRequired<ScalarEvolutionWrapperPass>();
@@ -236,7 +236,7 @@ namespace {
 			void createLocalAllocaForAnyPrivateVariable(IRBuilder<> &Builder, StrVmap& AnyPrivateMap);
 			void createLocalAllocaForReductionVariable(IRBuilder<> &Builder);
 
-			void buildAllocaForOMPVar(IRBuilder<> Builder);//actualy this doesn't Build Inst just use Builder func 
+			void buildAllocaForOMPVar(IRBuilder<> &Builder);//actualy this doesn't Build Inst just use Builder func 
 
 
 			void createAllocaForShareAfterLoop(IRBuilder<> &Builder, Loop* targetLoop);
@@ -285,9 +285,9 @@ namespace {
 			void initializeUndefinedPrivate(IRBuilder<> &IRBuilder, StrVmap& AnyPrivateMap);
 			void replaceCounterWithGEP(IRBuilder<> &Builder, std::string buildstr);
 			//---used in buildCapturedInstVector---//
-			void buildLocalLoopExitCondition(IRBuilder<> Builder);
-			Value* getThreadLocalLoopCounter(IRBuilder<> Builder);
-			void buildLocalLoopIncrement(IRBuilder<> Builder,Instruction* I);
+			void buildLocalLoopExitCondition(IRBuilder<> &Builder);
+			Value* getThreadLocalLoopCounter(IRBuilder<> &Builder);
+			void buildLocalLoopIncrement(IRBuilder<> &Builder,Instruction* I);
 			// void buildOriginalLoopVar(IRBuilder<> Builder);
 			void build_kmpc_for_static_fini_call(Module &M, IRBuilder<> &Builder, Function* OutFunc);
 			//--------------------------------------//
@@ -458,6 +458,7 @@ namespace {
 	}
 }
 char ParamGet::ID = 0;
+static RegisterPass<ParamGet> X("paramget", "Parameter Get Pass", true, false);
 INITIALIZE_PASS_BEGIN(ParamGet, "paramget", "Parameter Get Pass", true, false)
 INITIALIZE_PASS_DEPENDENCY(ScalarEvolutionWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)

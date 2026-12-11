@@ -30,9 +30,7 @@ namespace llvm {
 	{
 	public:
 		static char ID;
-		DependencyCheck() : FunctionPass(ID) {
-			 initializeDependencyCheckPass(*PassRegistry::getPassRegistry());
-			} 
+		DependencyCheck() : FunctionPass(ID) {}
 
 		void getAnalysisUsage(AnalysisUsage &AU) const override{
       AU.setPreservesAll();
