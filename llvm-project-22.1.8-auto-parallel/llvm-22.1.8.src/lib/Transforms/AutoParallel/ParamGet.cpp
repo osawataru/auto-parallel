@@ -60,53 +60,6 @@ static Type *inferPointerType(Value *Ptr) {
   return Candidate;
 }
 
-// Lifted floating-point values are stored through byte GEPs as integer bit
-// patterns (load i64 -> bitcast to double, and the reverse for stores).  A
-// reduction must use the semantic FP type; using the GEP's i8 element type
-// creates an i8 accumulator, while using i64 performs integer addition on the
-// bits of a double.
-static Type *inferReductionType(Value *Ptr) {
-  if (!Ptr || !Ptr->getType()->isPointerTy())
-    return Ptr ? Ptr->getType() : nullptr;
-
-  Type *FPCandidate = nullptr;
-  auto MergeFPType = [&](Type *Ty) {
-    if (!Ty || (!Ty->isFloatTy() && !Ty->isDoubleTy()))
-      return true;
-    if (FPCandidate && FPCandidate != Ty)
-      return false;
-    FPCandidate = Ty;
-    return true;
-  };
-
-  for (User *U : Ptr->users()) {
-    if (auto *LI = dyn_cast<LoadInst>(U)) {
-      if (LI->getPointerOperand() != Ptr)
-        continue;
-      if (!MergeFPType(LI->getType()))
-        return nullptr;
-      for (User *LoadUser : LI->users()) {
-        auto *BC = dyn_cast<BitCastInst>(LoadUser);
-        if (BC && BC->getOperand(0) == LI &&
-            !MergeFPType(BC->getType()))
-          return nullptr;
-      }
-    } else if (auto *SI = dyn_cast<StoreInst>(U)) {
-      if (SI->getPointerOperand() != Ptr)
-        continue;
-      Value *Stored = SI->getValueOperand();
-      if (!MergeFPType(Stored->getType()))
-        return nullptr;
-      if (auto *BC = dyn_cast<BitCastInst>(Stored)) {
-        if (!MergeFPType(BC->getOperand(0)->getType()))
-          return nullptr;
-      }
-    }
-  }
-
-  return FPCandidate ? FPCandidate : inferPointerType(Ptr);
-}
-
 bool ParamGet::runOnModule(Module &M)
 {
 	LLVMContext &TheContext = M.getContext();
@@ -2339,37 +2292,37 @@ Value* ParamGet::ParamGetCommon::buildInstruction(IRBuilder<> &Builder, Instruct
 			}
 			break;
 		case Instruction::ShuffleVector:
+			errs()<<"ShuffleVector is not debugged\n";
+			if( dyn_cast<ShuffleVectorInst>(I) )
 			{
-				errs()<<"Build ShuffleVector\n";
-				auto *SVI = dyn_cast<ShuffleVectorInst>(I);
-				if(!SVI)
-					return nullptr;
+				Value* operands[3];
 
-				Value* operands[2] = {nullptr, nullptr};
-				for(unsigned i=0;i<2;i++)
+				for(int i=0;i<3;i++)
 				{
-					Value* oldV = SVI->getOperand(i);
-					if(oldV->hasName())
+					Value* oldV = I->getOperand(i);
+					Value* V;
+					if( oldV->hasName() &&
+						BuiltValMap.find(oldV->getName().str()) != BuiltValMap.end() )
 					{
-						auto found = BuiltValMap.find(oldV->getName().str());
-						if(found != BuiltValMap.end())
-							operands[i] = found->second;
-					}
-					if(!operands[i])
-						operands[i] = dyn_cast<Constant>(oldV);
-					if(!operands[i])
+						V = BuiltValMap.find(oldV->getName().str())->second;
+					}else if( dyn_cast<Constant>(oldV) )
 					{
-						errs()<<"[ParamGet] unresolved ShuffleVector operand["
-							<<i<<"]: "<<*oldV<<"\n";
-						return nullptr;
+						V = oldV;
+						errs()<<"New V is same as the original V\n";
 					}
+					operands[i] = V;
 				}
 
-				buildval = Builder.CreateShuffleVector(
-					operands[0], operands[1], SVI->getShuffleMask(), I->getName());
+				buildval = dyn_cast<Value>(
+					Builder.CreateShuffleVector(
+							/* Value *V1 */ operands[0],
+							/* Value *V2 */ operands[1],
+							/* Value *Mask */ operands[2]
+						)
+				);			
 				BuiltValMap.insert( make_pair( I->getName().str(),buildval ) );
-				break;
 			}
+			break;
 		case Instruction::ExtractValue://ok in beforeBS.ll
 			if(ExtractValueInst* EVI = dyn_cast<ExtractValueInst>(I))
 			{
@@ -3897,7 +3850,7 @@ void ParamGet::ParamGetCommon::createLocalAllocaForReductionVariable(IRBuilder<>
 		Type* RedVarTy = reditr.second.first->getType();//This is RedVar before Create RedVar_Local
 		if( RedVarTy->isPointerTy() )//this is not for phi, for Load
 		{
-			RedVarTy = inferReductionType(reditr.second.first);
+			RedVarTy = inferPointerType(reditr.second.first);
 		}
 		//(debug)
 		// errs()<<"reduction variable: ";
@@ -4039,7 +3992,7 @@ Value* ParamGet::ParamGetCommon::getInitialValueForReductionOperand(
 	Type* RedVarTy = redV->getType();
 	if( RedVarTy->isPointerTy() )//this is not for phi, for Load
 	{
-		RedVarTy = inferReductionType(redV);
+		RedVarTy = inferPointerType(redV);
 	}
 	
 	switch( redop )
@@ -4197,7 +4150,7 @@ void ParamGet::ParamGetCommon::storeLocalInitialValueForReduction(IRBuilder<> &B
 		Type* RedVarTy = reditr.second.first->getType();//This is RedVar before Create RedVar_Local
 		//this is not for phi, for Load
 		if( RedVarTy->isPointerTy() ){
-			RedVarTy = inferReductionType(reditr.second.first);
+			RedVarTy = inferPointerType(reditr.second.first);
 		}
 		//set align
 		unsigned align = 4;
@@ -9471,7 +9424,7 @@ void ParamGet::ParamGetCommon::handleClauses(Module &M, IRBuilder<> &Builder,
 			valitr != AllocaToInitMap.end(); ++valitr)
 		{
 			unsigned align = 4;
-			Type* RedVarTy = inferReductionType(valitr->second);
+			Type* RedVarTy = inferPointerType(valitr->second);
 			if (!RedVarTy)
 				continue;
 			if( RedVarTy->isIntegerTy(64) || RedVarTy->isPointerTy() || RedVarTy->isDoubleTy() )
@@ -10099,7 +10052,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 	for(auto reditr : ReductionValMap)
 	{
 		string reductionName = reditr.first;
-		Type* RedVarTy = inferReductionType(
+		Type* RedVarTy = inferPointerType(
 			BuiltValMap.find(reductionName + "_Local")->second);
 		if (!RedVarTy)
 			continue;
@@ -10456,7 +10409,7 @@ void ParamGet::ParamGetCommon::createReductionCollect(Module &M, Function* OutFu
 	for(auto reditr : ReductionValMap)
 	{
 		string reductionName = reditr.first;
-		Type* RedVarTy = inferReductionType(
+		Type* RedVarTy = inferPointerType(
 			BuiltValMap.find(reductionName + "_Local")->second);
 		if (!RedVarTy)
 			continue;
@@ -11105,7 +11058,7 @@ void ParamGet::ParamGetCommon::buildReductionFuncBody(Function* RedFunc,
 		unsigned align = 4;
 		unsigned bitwidth = 32; // used in and_and , or_or
 		string reductionName = reditr.first;
-		Type* RedVarTy = inferReductionType(
+		Type* RedVarTy = inferPointerType(
 			BuiltValMap.find(reductionName + "_Local")->second);
 
 		if(!RedVarTy)

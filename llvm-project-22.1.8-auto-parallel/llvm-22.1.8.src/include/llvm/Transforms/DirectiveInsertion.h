@@ -80,7 +80,7 @@ namespace {
 		//declaration of our parallelization directive
 		void insert_llvm_directive_decl(Module &M, IRBuilder<> &Builder);
 		void create_llvm_directive_call(Module &M, IRBuilder<> &Builder,  Loop *L);
-		string getPrivateClause(string clauseStr, ValMap checkingMap, Loop *L);
+		string getPrivateClause(string clauseStr, ValMap checkingMap,  Loop *L);
 		string getReductionClause(Loop *L);
 
 		// 2024 added

@@ -2,42 +2,7 @@
 
 
 #include "llvm/Analysis/DependencyCheck.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Constants.h"
-
-// Recover the function argument from which a lifted address was calculated.
-// A64Lifter may route an address through ptrtoint, integer add/mul and inttoptr,
-// so getUnderlyingObject alone is insufficient.  Return nullptr when operands
-// contain different pointer roots; ambiguity must remain a dependency.
-static Argument *getUniqueArgumentRoot(Value *V, Function &F,
-                                       SmallPtrSetImpl<Value *> &Visited) {
-  if (!V || !Visited.insert(V).second)
-    return nullptr;
-
-  if (auto *Arg = dyn_cast<Argument>(V))
-    return Arg->getParent() == &F && Arg->getType()->isPointerTy() ? Arg
-                                                                  : nullptr;
-
-  auto *I = dyn_cast<Instruction>(V);
-  if (!I || isa<LoadInst>(I) || isa<CallBase>(I))
-    return nullptr;
-
-  Argument *Root = nullptr;
-  for (Value *Operand : I->operands()) {
-    Argument *OperandRoot = getUniqueArgumentRoot(Operand, F, Visited);
-    if (!OperandRoot)
-      continue;
-    if (Root && Root != OperandRoot)
-      return nullptr;
-    Root = OperandRoot;
-  }
-  return Root;
-}
-
-static Argument *getUniqueArgumentRoot(Value *V, Function &F) {
-  SmallPtrSet<Value *, 16> Visited;
-  return getUniqueArgumentRoot(V, F, Visited);
-}
 
 namespace llvm {
   FunctionPass *createDependencyCheckPass(){return new DependencyCheck();}
@@ -58,9 +23,6 @@ bool DependencyCheck::runOnFunction(Function &F)
     return false;
   }
   targetF = &F;
-  CanDepMap.clear();
-  NAVec.clear();
-  AliasVec.clear();
   LI = &getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   if( LI->empty() ){ 
     return false; 
@@ -134,19 +96,44 @@ DependencyCheck::ValMap &DependencyCheck::getDependencyCandidate(Loop* L)
 //TODO
 // 2024 added ===================================
 void DependencyCheck::getNAVec(){
-  // Follow every SSA use of a noalias argument.  Lifted code commonly starts
-  // with ptrtoint before spilling the value, so restricting the first use to
-  // Store/GEP loses the argument provenance immediately.
+  // make ArgMap
   for(auto arg = targetF->arg_begin(); arg != targetF->arg_end(); arg++){
     if(!(arg->hasNoAliasAttr()))
       continue;
-    for(User *U : arg->users()){
-      auto *I = dyn_cast<Instruction>(U);
-      if(I == nullptr || find(NAVec.begin(), NAVec.end(), I) != NAVec.end())
-        continue;
-      NAVec.push_back(I);
-      getNAVec(I);
-    }
+
+    for(BasicBlock &BB : *targetF)
+      for(Instruction &I : BB){
+        if(I.getOpcode()==Instruction::Store){
+          // debug
+          //errs()<<"[@] ";
+          //I.print(errs());
+          //errs()<<"\n";
+
+          if(I.getOperand(0) == arg){
+            //errs()<<"[@] oprand and arg are same.\n";
+
+            if(find(NAVec.begin(), NAVec.end(), &I) == NAVec.end()){
+              NAVec.push_back(&I);
+              getNAVec(I.getOperand(1));
+            }
+          }
+        }
+        else if(I.getOpcode()==Instruction::GetElementPtr){
+          // debug
+          //errs()<<"[@] ";
+          //I.print(errs());
+          //errs()<<"\n";
+
+          if(I.getOperand(0) == arg){
+            //errs()<<"[@] oprand and arg are same.\n";
+
+            if(find(NAVec.begin(), NAVec.end(), &I) == NAVec.end()){
+              NAVec.push_back(&I);
+              getNAVec(&I);
+            }
+          }
+        }
+      }
   }
 }
 
@@ -259,16 +246,6 @@ void DependencyCheck::collectDependencyCandidate(Loop* L,   string loopCounterNa
         //collect dependence comparing Instruction in same loop
         for(BasicBlock* BB : L->blocks()){
           for(Instruction &I : *BB){
-            Value *OtherMemory = nullptr;
-            if(auto *Load = dyn_cast<LoadInst>(&I)){
-              OtherMemory = Load->getPointerOperand();
-            }
-            else if(auto *Store = dyn_cast<StoreInst>(&I)){
-              OtherMemory = Store->getPointerOperand();
-            }
-            else{
-              continue;
-            }
             // //added for thesis eval
             // if(I.getOpcode() != Instruction::Load || I.getOpcode() != Instruction::Store){
             //   continue;
@@ -300,11 +277,12 @@ void DependencyCheck::collectDependencyCandidate(Loop* L,   string loopCounterNa
                 StoreMemory->setName("dependency_candidate");
               }
               string dependencyStoreName = StoreMemory->getName().str();
-              // Also record the memory referenced by the other load/store.
-              if(!OtherMemory->hasName()){
-                OtherMemory->setName("dependency_candidate");
+              //alse we register the name of loaded memory
+              Value* LoadMemory = I.getOperand(0);
+              if(!LoadMemory->hasName()){
+                LoadMemory->setName("dependency_candidate");
               }
-              string dependencyLoadName = OtherMemory->getName().str();
+              string dependencyLoadName = LoadMemory->getName().str();
 
               //WARNING: for the safe detection of dependency, array subscripts may determine the pair as no dependency that actualy depends
               // //if the memory is GEP, restrictly check dependency.
@@ -329,27 +307,17 @@ void DependencyCheck::collectDependencyCandidate(Loop* L,   string loopCounterNa
               //I.print(errs());
               //errs()<<"\n";
 
-              // noalias only separates accesses based on different pointer
-              // roots.  The old NAVec test discarded every confused access
-              // derived from a noalias argument, including true dependencies
-              // between two elements of the same array.
+              // エイリアス
               if(Dep->isConfused()){
-                Argument *StoreRoot =
-                    getUniqueArgumentRoot(StoreMemory, *targetF);
-                Argument *OtherRoot =
-                    getUniqueArgumentRoot(OtherMemory, *targetF);
-                if(StoreRoot && OtherRoot && StoreRoot != OtherRoot &&
-                   (StoreRoot->hasNoAliasAttr() ||
-                    OtherRoot->hasNoAliasAttr())){
+                if(find(NAVec.begin(), NAVec.end(), dyn_cast<Value>(&I)) != NAVec.end()){
+                  //debug
+                  //errs()<<"[DC] find in NoAliasVec: ";
+                  //I.print(errs());
+                  //errs()<<"\n";
+                  
                   continue;
                 }
-                // Same-root ambiguity is the normal shape of a reduction.
-                // Keep it in CanDepMap so ReductionDetect can classify it,
-                // but do not reject it merely because DA reported confused.
-                // Unknown roots or distinct roots without a noalias proof are
-                // genuine alias hazards and remain in AliasVec.
-                if(!StoreRoot || !OtherRoot || StoreRoot != OtherRoot)
-                  AliasVec.push_back(candI);
+                AliasVec.push_back(candI);
               }
               // ====================================
 

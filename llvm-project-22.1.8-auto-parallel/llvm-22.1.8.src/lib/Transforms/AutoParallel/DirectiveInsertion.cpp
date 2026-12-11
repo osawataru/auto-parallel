@@ -1,107 +1,67 @@
 #include "llvm/Transforms/DirectiveInsertion.h"
 
-#include "llvm/Analysis/AliasAnalysis.h"
-#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/CommandLine.h"
 static cl::list<std::string> TargetFuncs("ditarget", cl::desc("Specify function to parralelize"), cl::CommaSeparated, cl::OneOrMore);
-static cl::opt<bool> UseCounterBasedIndependence(
-    "di-use-counter-independence",
-    cl::desc("Resolve memory dependencies solely from GEP loop-counter use"),
-    cl::init(false));
 
-// A64Lifter preserves addresses in integer registers.  Consequently a fresh
-// allocation commonly reaches a call as
-//
-//   call i64 @polybench_alloc_data(...)
-//   inttoptr i64 %result to ptr
-//
-// and LLVM's ordinary underlying-object lookup cannot recover the allocation.
-// Return a stable identity only for objects whose origin is safe to distinguish.
-// The two wrappers below are part of the PolyBench runtime: every invocation
-// obtains a new object through posix_memalign.  Unknown integer-returning calls
-// deliberately remain unprovable.
-static Value *getCallSiteObject(Value *V) {
-  if (!V)
+static Type *inferPointerType(Value *Ptr) {
+  if (!Ptr || !Ptr->getType()->isPointerTy())
     return nullptr;
 
-  V = V->stripPointerCasts();
-  if (auto *I2P = dyn_cast<IntToPtrInst>(V))
-    V = I2P->getOperand(0);
+  // 優先順位1：ポインタ自身の定義情報
+  if (auto *AI = dyn_cast<AllocaInst>(Ptr))
+    return AI->getAllocatedType();
 
-  while (auto *Cast = dyn_cast<CastInst>(V))
-    V = Cast->getOperand(0);
+  if (auto *GV = dyn_cast<GlobalVariable>(Ptr))
+    return GV->getValueType();
 
-  if (auto *CB = dyn_cast<CallBase>(V)) {
-    Function *Callee = CB->getCalledFunction();
-    if (!Callee)
-      return nullptr;
+  if (auto *GEP = dyn_cast<GetElementPtrInst>(Ptr))
+    return GEP->getResultElementType();
 
-    StringRef Name = Callee->getName();
-    if (Name == "malloc" || Name == "calloc" || Name == "aligned_alloc" ||
-        Name == "valloc" || Name == "xmalloc" ||
-        Name == "polybench_alloc_data")
-      return CB;
+  // 優先順位2：使用命令が持つ型情報
+  Type *Candidate = nullptr;
 
-    return nullptr;
-  }
-
-  if (!V->getType()->isPointerTy())
-    return nullptr;
-
-  Value *Object = getUnderlyingObject(V);
-  return isIdentifiedObject(Object) ? Object : nullptr;
-}
-
-// Prove that ArgNo is disjoint from every other pointer argument at every
-// reachable direct call site.  Merely having different SSA values or different
-// pointee types is not proof of no-aliasing, especially with opaque pointers.
-static bool isNoAliasAtAllCallSites(Function &F, unsigned ArgNo) {
-  bool SawCall = false;
-
-  for (User *U : F.users()) {
-    auto *CB = dyn_cast<CallBase>(U);
-    if (!CB || CB->getCalledFunction() != &F)
-      return false;
-
-    Function *Caller = CB->getFunction();
-    // An internal function with no users cannot be entered, so calls in the
-    // lifter's unused indirect-call dispatcher do not constrain this proof.
-    if (Caller && Caller->hasLocalLinkage() && Caller->use_empty())
+  for (User *U : Ptr->users()) {
+    auto *I = dyn_cast<Instruction>(U);
+    if (!I)
       continue;
 
-    if (ArgNo >= CB->arg_size())
-      return false;
+    Type *Ty = nullptr;
 
-    Value *Object = getCallSiteObject(CB->getArgOperand(ArgNo));
-    if (!Object)
-      return false;
-
-    SawCall = true;
-    for (unsigned OtherNo = 0; OtherNo < F.arg_size(); ++OtherNo) {
-      if (OtherNo == ArgNo || OtherNo >= CB->arg_size())
-        continue;
-
-      Argument *OtherArg = F.getArg(OtherNo);
-      if (!OtherArg->getType()->isPointerTy())
-        continue;
-
-      Value *OtherObject = getCallSiteObject(CB->getArgOperand(OtherNo));
-      if (!OtherObject || Object == OtherObject)
-        return false;
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+      if (GEP->getPointerOperand() == Ptr)
+        Ty = GEP->getSourceElementType();
     }
+    else if (auto *LI = dyn_cast<LoadInst>(I)) {
+      if (LI->getPointerOperand() == Ptr)
+        Ty = LI->getType();
+    }
+    else if (auto *SI = dyn_cast<StoreInst>(I)) {
+      if (SI->getPointerOperand() == Ptr)
+        Ty = SI->getValueOperand()->getType();
+    }
+    else if (auto *RMW = dyn_cast<AtomicRMWInst>(I)) {
+      if (RMW->getPointerOperand() == Ptr)
+        Ty = RMW->getValOperand()->getType();
+    }
+    else if (auto *CXI = dyn_cast<AtomicCmpXchgInst>(I)) {
+      if (CXI->getPointerOperand() == Ptr)
+        Ty = CXI->getCompareOperand()->getType();
+    }
+
+    if (!Ty)
+      continue;
+
+    // 同じ優先順位の型候補を比較
+    if (Candidate && Candidate != Ty)
+      return nullptr;
+
+    Candidate = Ty;
   }
 
-  return SawCall;
-}
-
-static Value *getDependencyMemory(Value *V) {
-  if (auto *SI = dyn_cast_or_null<StoreInst>(V))
-    return SI->getPointerOperand();
-  if (auto *LI = dyn_cast_or_null<LoadInst>(V))
-    return LI->getPointerOperand();
-  return V;
+  // 候補がなければnullptr
+  return Candidate;
 }
 
 bool DirectiveInsertion::runOnModule(Module &M)
@@ -138,22 +98,74 @@ bool DirectiveInsertion::runOnModule(Module &M)
     }
     errs()<<"[DirectiveInsertion] [Function: "<<F.getName().str()<<"]\n";
     
-    // Recover noalias from call sites.  The previous implementation inferred
-    // it from the pointee type and only rejected literally identical operands.
-    // That fails for lifted opaque-pointer IR and is not a sound alias proof.
+    //TODO
+    // 2024 added =========================================
+    // add noalias attribute
     for(auto arg = F.arg_begin(); arg != F.arg_end(); arg++){
-      if(!arg->getType()->isPointerTy())
-        continue;
+      // ポインタ
+      if(arg->getType()->isPointerTy()){
+        unsigned argNo = arg->getArgNo();
+        //debug
+        errs()<<"[NA] checking arg: "<<*arg<<"\n";
 
-      errs()<<"[NA] checking arg: "<<*arg<<"\n";
-      if(isNoAliasAtAllCallSites(F, arg->getArgNo())){
-        errs()<<"[NA] Proven from allocation origins: "<<*arg<<"\n";
-        arg->addAttr(Attribute::NoAlias);
-      }else{
-        errs()<<"[NA] Skip: distinct allocation origins are not proven at "
-                "all call sites\n";
+        Type *elementTy = inferPointerType(arg);
+        if(elementTy == nullptr){
+          errs()<<"[NA] Skip: opaque-pointer pointee type is not uniquely and "
+                  "safely inferable\n";
+          continue;
+        }
+
+        // void
+        if(elementTy->isIntegerTy(8)){
+          vector<Value*> intEightVec;
+          getValueUse(arg, F, &intEightVec);
+          //debug
+          errs()<<"[NA] ---------intEightVec---------\n";
+          for(Value* v : intEightVec){
+            v->print(errs());
+            errs()<<"\n";
+          }
+          errs()<<"[NA] -----------------------\n";
+
+          // voidかi8か判定
+          bool ieFlag = false;
+          for(auto ie: intEightVec){
+            if(dyn_cast<BitCastInst>(ie)){
+              errs()<<"[NA] This attr may be void\n";
+              ieFlag = true;
+              continue;
+            }
+          }
+          if(!ieFlag && !hasSameAddr(M, F, argNo)){
+            errs()<<"[NA] NoAlias Attr add to "<<*arg<<"\n";
+            arg->addAttr(Attribute::NoAlias);
+          }
+        }
+        // 配列
+        else if(ArrayType* array = dyn_cast<ArrayType>(elementTy)){
+          Type* elemTy = getArrayElemTy(array);
+          if(!dyn_cast<PointerType>(elemTy) && !hasSameAddr(M, F, argNo)){
+            errs()<<"[NA] NoAlias Attr add to "<<*arg<<"\n";
+            arg->addAttr(Attribute::NoAlias);
+          }
+        }
+        // 構造体
+        else if(StructType* st = dyn_cast<StructType>(elementTy)){
+          if(!hasStructElemPointerTy(st) && !hasSameAddr(M, F, argNo)){
+            errs()<<"[NA] NoAlias Attr add to "<<*arg<<"\n";
+            arg->addAttr(Attribute::NoAlias);
+          }
+        }
+        // 上記以外（スカラーのポインタ）
+        else{
+          if(!hasSameAddr(M, F, argNo)){
+            errs()<<"[NA] NoAlias Attr add to "<<*arg<<"\n";
+            arg->addAttr(Attribute::NoAlias);
+          }
+        }
       }
     }
+    // =========================================
 
     /*
 		//call private detect pass
@@ -356,24 +368,19 @@ void DirectiveInsertion::insertDirective(Module &M, IRBuilder<> &Builder, Depend
     string depName = mappair.first;
     Instruction* depI = dyn_cast<Instruction>(mappair.second);
     //if the dependency is recorded in AllPrivateMap, it can be resolved
-    if(AllPrivateMap.find(depName) != AllPrivateMap.end()){
+    if( AllPrivateMap.find(depName) != AllPrivateMap.end() ){
       errs()<<"[DirectiveInsertion] privatizable: ";
     }
     //if the dependency is recorded in ReductionableMap, it can be resolved
-    else if(auto RedIt = ReductionableMap.find(depName);
-            RedIt != ReductionableMap.end() &&
-            getDependencyMemory(RedIt->second) ==
-                getDependencyMemory(mappair.second)){
+    else if(ReductionableMap.find(depName) != ReductionableMap.end()){
       errs()<<"[DirectiveInsertion] reductionable: ";
     }
     // TODO
     // 2024 added =========================
-    else if(UseCounterBasedIndependence &&
-            UseAllCounterMap.find(depName) != UseAllCounterMap.end()){
+    else if(UseAllCounterMap.find(depName) != UseAllCounterMap.end()){
       errs()<<"[DirectiveInsertion] use all counter: ";
     }
-    else if(UseCounterBasedIndependence &&
-            UsePartialCounterMap.find(depName) != UsePartialCounterMap.end()){
+    else if(UsePartialCounterMap.find(depName) != UsePartialCounterMap.end()){
       auto itr = UsePartialCounterMap.find(depName);
       MapMap LCMap = DC->getLoopCounterMap(L);
       //debug
@@ -474,7 +481,7 @@ void DirectiveInsertion::create_llvm_directive_call(Module &M, IRBuilder<> &Buil
   }
   string clauseStr;
   //create private clause
-  clauseStr = getPrivateClause("private", PrivateMap, L);
+  clauseStr = getPrivateClause("private",PrivateMap,L);
   if( !clauseStr.empty() ){
     MDString* MDStr = MDString::get(TheContext, clauseStr.c_str());
     if( Metadata* MD = dyn_cast<Metadata>(MDStr) ){
@@ -484,7 +491,7 @@ void DirectiveInsertion::create_llvm_directive_call(Module &M, IRBuilder<> &Buil
     }
   }
   //create lastprivate clause
-  clauseStr = getPrivateClause("lastprivate", LastPrivateMap, L);
+  clauseStr = getPrivateClause("lastprivate",LastPrivateMap,L);
   if( !clauseStr.empty() ){
     MDString* MDStr = MDString::get(TheContext, clauseStr.c_str());
     if( Metadata* MD = dyn_cast<Metadata>(MDStr) ){
@@ -494,7 +501,7 @@ void DirectiveInsertion::create_llvm_directive_call(Module &M, IRBuilder<> &Buil
     }
   }
   //create firstprivate clause
-  clauseStr = getPrivateClause("firstprivate", FirstPrivateMap, L);
+  clauseStr = getPrivateClause("firstprivate",FirstPrivateMap,L);
   if( !clauseStr.empty() ){
     MDString* MDStr = MDString::get(TheContext, clauseStr.c_str());
     if( Metadata* MD = dyn_cast<Metadata>(MDStr) ){
@@ -545,16 +552,22 @@ void DirectiveInsertion::create_llvm_directive_call(Module &M, IRBuilder<> &Buil
 
 //########################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
 
-string DirectiveInsertion::getPrivateClause(string clauseStr,
-                                            ValMap checkingMap, Loop *L)
+string DirectiveInsertion::getPrivateClause(string clauseStr, ValMap checkingMap,  Loop *L)
 {
   vector<string> PrivateNames;
   for(auto mappair : checkingMap){
-    Value *priV = mappair.second;
-    if(Instruction *priI = dyn_cast<Instruction>(priV)){
-      if(L->contains(priI) &&
-         LI->getLoopDepth(priI->getParent()) == L->getLoopDepth())
+    Value* priV = mappair.second;
+    //debug
+    // errs()<<"pri arg: ";
+    // priV->print(errs());
+    // errs()<<"\n";
+
+    if( Instruction* priI = dyn_cast<Instruction>(priV) ){
+      if( L->contains(priI) && 
+          LI->getLoopDepth(priI->getParent()) == L->getLoopDepth() )
+      {
         PrivateNames.push_back(mappair.first);
+      }
     }
   }
   string resultStr;
